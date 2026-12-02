@@ -134,7 +134,7 @@ class ProcessSupplierReceiptJob implements ShouldQueue
                 $receipt->source.':receipt',
             );
             $sheets->publishOperational([$line->variant_id]);
-            DB::transaction(function () use ($receipt): void {
+            $queueTracker = DB::transaction(function () use ($receipt): bool {
                 $committed = ProcurementSupplierReceipt::query()->lockForUpdate()->findOrFail($receipt->id);
                 $committed->fill([
                     'post_process_status' => 'completed',
@@ -145,10 +145,22 @@ class ProcessSupplierReceiptJob implements ShouldQueue
                     $committed->incoming_tracker_status ??= 'pending';
                 }
                 $committed->save();
+
+                return config('google_sheets.incoming_stock_tracker_enabled')
+                    && $committed->incoming_tracker_status === 'pending';
             });
         } catch (\Throwable $e) {
             $receipt->update(['post_process_status' => 'failed', 'error' => $e->getMessage()]);
             throw $e;
+        }
+
+        if ($queueTracker) {
+            try {
+                SyncIncomingStockTrackerJob::dispatch($receipt->id);
+            } catch (\Throwable $exception) {
+                // Keep the committed receipt pending for the scheduled catch-up.
+                report($exception);
+            }
         }
     }
 }

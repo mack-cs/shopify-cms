@@ -54,7 +54,16 @@ final class IncomingStockTrackerSync
             $users = $userIds->map(fn ($id) => $id ? ($names[$id] ?? 'CMS user #'.$id) : 'System')->unique();
             $latest = $receipts->last();
             $date = $latest->processed_at->copy()->setTimezone(config('google_sheets.timezone'))->toDateString();
-            $values = ['STOCK RECEIVED', $users->implode(', '), implode(', ', $grvs), $date, (int) $receipts->sum('quantity_received')];
+            $line = $receipt->line;
+            $cancelled = $line->status === 'cancelled';
+            $outstanding = $line->quantity_outstanding;
+            $complete = $line->status === 'completed' || $outstanding === 0;
+            $orderStatus = $cancelled ? 'Cancelled' : ($complete ? 'Complete' : 'Part');
+            $values = [
+                'H:I' => [$orderStatus, $orderStatus === 'Part' ? $outstanding : ''],
+                'J:N' => ['STOCK RECEIVED', $users->implode(', '), implode(', ', $grvs), $date, (int) $receipts->sum('quantity_received')],
+                'P:Q' => [$orderStatus === 'Part' ? 'Open' : 'Closed', $orderStatus === 'Part' ? 'Open' : $orderStatus],
+            ];
 
             $matches = $this->matches($sheet, $tab, $sku, $order);
             if (count($matches) !== 1) {
@@ -65,27 +74,33 @@ final class IncomingStockTrackerSync
 
             $row = array_key_first($matches);
             $current = $matches[$row];
-            $existingGrvs = preg_split('/\s*,\s*/', trim((string) ($current[2] ?? '')), -1, PREG_SPLIT_NO_EMPTY);
+            $existingGrvs = preg_split('/\s*,\s*/', trim((string) $current['J:N'][2]), -1, PREG_SPLIT_NO_EMPTY);
             if (array_diff($existingGrvs, $grvs) !== []) {
                 $this->block($receipt, 'The tracker row contains a GRV unknown to this CMS SKU and order.');
 
                 return;
             }
             if ($current !== $values) {
-                $target = $this->sheets->range($tab, "J{$row}:N{$row}");
-                $formulas = $this->sheets->rangeValues($target, $sheet, ['valueRenderOption' => 'FORMULA']);
-                if (collect($formulas[0] ?? [])->contains(fn ($value) => is_string($value) && str_starts_with($value, '='))) {
-                    $this->block($receipt, 'The tracker row has a formula in J:N.');
+                $updates = [];
+                foreach ($values as $columns => $cells) {
+                    if ($current[$columns] === $cells) {
+                        continue;
+                    }
+                    [$start, $end] = explode(':', $columns);
+                    $target = $this->sheets->range($tab, "{$start}{$row}:{$end}{$row}");
+                    $formulas = $this->sheets->rangeValues($target, $sheet, ['valueRenderOption' => 'FORMULA']);
+                    if (collect($formulas[0] ?? [])->contains(fn ($value) => is_string($value) && str_starts_with($value, '='))) {
+                        $this->block($receipt, "The tracker row has a formula in {$columns}.");
 
-                    return;
+                        return;
+                    }
+                    $updates[] = ['range' => $target, 'values' => [$cells]];
                 }
                 $rechecked = $this->matches($sheet, $tab, $sku, $order);
                 if ($rechecked !== $matches || ! $lock->isOwnedByCurrentProcess()) {
                     throw new RuntimeException('The tracker row or synchronization lock changed before writing.');
                 }
-                $this->sheets->batchUpdateValues([
-                    ['range' => $target, 'values' => [$values]],
-                ], $sheet);
+                $this->sheets->batchUpdateValues($updates, $sheet);
                 $verified = $this->matches($sheet, $tab, $sku, $order);
                 if (count($verified) !== 1 || reset($verified) !== $values) {
                     throw new RuntimeException('Google Sheets readback did not confirm the receipt values.');
@@ -101,10 +116,14 @@ final class IncomingStockTrackerSync
     private function matches(string $sheet, string $tab, string $sku, string $order): array
     {
         $matches = [];
-        $rows = $this->sheets->rangeValues($this->sheets->range($tab, 'B3:N'), $sheet, ['valueRenderOption' => 'UNFORMATTED_VALUE']);
+        $rows = $this->sheets->rangeValues($this->sheets->range($tab, 'B3:Q'), $sheet, ['valueRenderOption' => 'UNFORMATTED_VALUE']);
         foreach ($rows as $offset => $cells) {
             if (trim((string) ($cells[0] ?? '')) === $sku && trim((string) ($cells[2] ?? '')) === $order) {
-                $matches[$offset + 3] = array_pad(array_slice($cells, 8, 5), 5, '');
+                $matches[$offset + 3] = [
+                    'H:I' => array_pad(array_slice($cells, 6, 2), 2, ''),
+                    'J:N' => array_pad(array_slice($cells, 8, 5), 5, ''),
+                    'P:Q' => array_pad(array_slice($cells, 14, 2), 2, ''),
+                ];
             }
         }
 

@@ -64,13 +64,15 @@ it('updates only the tracker receipt cells and retries without changing stock re
     }
     $second->update(['receiving_authorization' => ['actor_id' => $secondUser->id]]);
     $managed = ['STOCK RECEIVED', 'Mack', $first->grv_number, '2026-11-30', 3];
+    $orderCells = ['', ''];
+    $statusCells = ['', ''];
     $writes = 0;
     $loseResponse = true;
     $mode = 'unique';
     $base = ['TRACKER-SKU', 'manual product value', 'PO-TRACKER', 10, '', '', '', '=E4-N4'];
     \Illuminate\Support\Facades\Http::preventStrayRequests();
     \Illuminate\Support\Facades\Http::fake(function (\Illuminate\Http\Client\Request $request) use (
-        &$managed, &$writes, &$loseResponse, &$mode, $base
+        &$managed, &$orderCells, &$statusCells, &$writes, &$loseResponse, &$mode, $base
     ) {
         expect($request->url())->toContain('/spreadsheets/test-tracker/');
         if ($request->method() === 'POST') {
@@ -78,19 +80,34 @@ it('updates only the tracker receipt cells and retries without changing stock re
             $competingLock = \Illuminate\Support\Facades\Cache::store('database')->lock('incoming-stock-tracker:'.$key, 660);
             expect($competingLock->get())->toBeFalse();
             $writes++;
-            expect($request['valueInputOption'])->toBe('RAW')
-                ->and($request['data'])->toHaveCount(1)
-                ->and($request['data'][0]['range'])->toBe("'Stock Tracker'!J4:N4");
-            $managed = $request['data'][0]['values'][0];
+            expect($request['valueInputOption'])->toBe('RAW');
+            foreach ($request['data'] as $update) {
+                $cells = $update['values'][0];
+                switch ($update['range']) {
+                    case "'Stock Tracker'!H4:I4":
+                        $orderCells = $cells;
+                        break;
+                    case "'Stock Tracker'!J4:N4":
+                        $managed = $cells;
+                        break;
+                    case "'Stock Tracker'!P4:Q4":
+                        $statusCells = $cells;
+                        break;
+                    default:
+                        throw new RuntimeException('Unexpected tracker range '.$update['range']);
+                }
+            }
 
             return \Illuminate\Support\Facades\Http::response([], $loseResponse ? 503 : 200);
         }
         if (str_contains($request->url(), 'valueRenderOption=FORMULA')) {
-            return \Illuminate\Support\Facades\Http::response(['values' => [$managed]]);
+            return \Illuminate\Support\Facades\Http::response(['values' => [[]]]);
         }
 
         $rows = [['TRACKER-SKU', '', 'PO-OTHER']];
-        $rows[] = $mode === 'missing' ? ['OTHER-SKU', '', 'PO-TRACKER'] : [...$base, ...$managed];
+        $rows[] = $mode === 'missing'
+            ? ['OTHER-SKU', '', 'PO-TRACKER']
+            : [...array_slice($base, 0, 6), ...$orderCells, ...array_pad($managed, 5, ''), '=E4-N4', ...$statusCells];
         $rows[] = $mode === 'duplicate' ? $base : ['OTHER-SKU', '', 'PO-TRACKER'];
 
         return \Illuminate\Support\Facades\Http::response(['values' => $rows]);
@@ -104,6 +121,8 @@ it('updates only the tracker receipt cells and retries without changing stock re
     $job->handle($tracker);
     $job->handle($tracker);
     expect($writes)->toBe(1)
+        ->and($orderCells)->toBe(['Part', 3])
+        ->and($statusCells)->toBe(['Open', 'Open'])
         ->and($managed)->toBe(['STOCK RECEIVED', 'Mack, Shona', "{$first->grv_number}, {$second->grv_number}", '2026-11-30', 7])
         ->and($first->fresh()->incoming_tracker_status)->toBe('synced')
         ->and($second->fresh()->incoming_tracker_status)->toBe('synced')
@@ -127,6 +146,14 @@ it('updates only the tracker receipt cells and retries without changing stock re
             ->and($second->fresh()->incoming_tracker_error)->toContain($error)
             ->and($writes)->toBe(2);
     }
+
+    $managed[2] = $first->grv_number;
+    $line->update(['quantity_ordered' => 7, 'status' => 'completed']);
+    $second->fresh()->update(['incoming_tracker_status' => 'pending']);
+    $job->handle($tracker);
+    expect($orderCells)->toBe(['Complete', ''])
+        ->and($statusCells)->toBe(['Closed', 'Complete'])
+        ->and($second->fresh()->incoming_tracker_status)->toBe('synced');
 });
 
 it('creates an order and updates the CMS-owned outstanding summary', function (): void {

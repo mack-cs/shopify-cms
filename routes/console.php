@@ -842,7 +842,7 @@ Artisan::command('procurement:reconcile-supplier-reporting {--dry-run : Preview 
     return self::SUCCESS;
 })->purpose('Reconcile supplier order line statuses and supplier-order reporting summaries from historical receipts.');
 
-Artisan::command('procurement:sync-incoming-stock-tracker {--retry= : Retry a blocked or failed receipt ID}', function (): int {
+Artisan::command('procurement:sync-incoming-stock-tracker {--retry= : Retry a blocked or failed receipt ID} {--resync= : Refresh a synced receipt ID}', function (): int {
     if (! config('google_sheets.incoming_stock_tracker_enabled')) {
         $this->info('Incoming stock tracker synchronization is disabled.');
 
@@ -851,6 +851,11 @@ Artisan::command('procurement:sync-incoming-stock-tracker {--retry= : Retry a bl
 
     $receipts = \App\Models\ProcurementSupplierReceipt::query()
         ->where('status', 'succeeded')->where('post_process_status', 'completed');
+    if ($this->option('retry') !== null && $this->option('resync') !== null) {
+        $this->error('Use either --retry or --resync.');
+
+        return 1;
+    }
     if (($retry = $this->option('retry')) !== null) {
         $updated = (clone $receipts)->whereKey($retry)->whereIn('incoming_tracker_status', ['failed', 'blocked'])
             ->update(['incoming_tracker_status' => 'pending', 'incoming_tracker_error' => null]);
@@ -860,6 +865,16 @@ Artisan::command('procurement:sync-incoming-stock-tracker {--retry= : Retry a bl
             return 1;
         }
         $receipts->whereKey($retry);
+    }
+    if (($resync = $this->option('resync')) !== null) {
+        $updated = (clone $receipts)->whereKey($resync)->where('incoming_tracker_status', 'synced')
+            ->update(['incoming_tracker_status' => 'pending', 'incoming_tracker_error' => null]);
+        if ($updated !== 1) {
+            $this->error('No synced tracker receipt matches that receipt ID.');
+
+            return 1;
+        }
+        $receipts->whereKey($resync);
     }
 
     $receipts->whereIn('incoming_tracker_status', ['pending', 'retrying'])->select('id')
