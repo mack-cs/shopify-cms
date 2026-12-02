@@ -3,6 +3,9 @@
 return [
     'enabled' => filter_var(env('GOOGLE_SHEETS_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
     'spreadsheet_id' => env('GOOGLE_SHEETS_SPREADSHEET_ID', ''),
+    'incoming_stock_tracker_enabled' => filter_var(env('GOOGLE_SHEETS_INCOMING_STOCK_TRACKER_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+    'incoming_stock_tracker_spreadsheet_id' => env('GOOGLE_SHEETS_INCOMING_STOCK_TRACKER_SPREADSHEET_ID', ''),
+    'incoming_stock_tracker_tab' => env('GOOGLE_SHEETS_INCOMING_STOCK_TRACKER_TAB', ''),
     'master_tab' => env('GOOGLE_SHEETS_MASTER_TAB', 'master-file'),
     'change_log_tab' => env('GOOGLE_SHEETS_CHANGE_LOG_TAB', 'Change Log'),
     'service_account_json' => env('GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON', ''),

@@ -22,10 +22,13 @@ use App\Services\ProcurementPipelineService;
 use App\Services\ProductInventoryCsvImporter;
 use Filament\Actions;
 use Filament\Actions\StaticAction;
+use Filament\Forms\Components\Checkbox;
 use Filament\Forms\Components\FileUpload;
+use Filament\Forms\Components\Radio;
 use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\Select;
 use Filament\Forms\Components\Hidden;
+use Filament\Forms\Get;
 use Filament\Notifications\Notification;
 use Filament\Resources\Pages\ListRecords;
 use Filament\Resources\Pages\ListRecords\Tab;
@@ -292,9 +295,14 @@ class ListInventories extends ListRecords
             ->modalContent(fn () => view('filament.inventory.supplier-import-preview', ['batch' => $this->supplierBatch()]))
             ->modalSubmitAction(function (StaticAction $action): StaticAction {
                 $batch = $this->supplierBatch();
+                $data = $this->mountedActionsData[array_key_last($this->mountedActionsData ?? [])] ?? [];
 
                 return $action
-                    ->label($batch?->type === 'receipt' ? 'Confirm & Stage Valid Receipts' : 'Confirm & Save Valid Rows')
+                    ->label(match (true) {
+                        $batch?->type !== 'receipt' => 'Confirm & Save Valid Rows',
+                        ($data['receipt_destination'] ?? null) === 'cms' => 'Confirm and Save to CMS',
+                        default => 'Confirm and Update Shopify',
+                    })
                     ->disabled(! $batch || $batch->valid_count < 1);
             })
             ->modalCancelActionLabel('Cancel')
@@ -304,14 +312,30 @@ class ListInventories extends ListRecords
                     return [];
                 }
                 $warnings = $csv->outOfSequenceWarnings($batch);
-                if ($warnings->isEmpty()) {
-                    return [];
+                $fields = [];
+                if ($warnings->isNotEmpty()) {
+                    $fields[] = Textarea::make('out_of_sequence_reason')->label('Reason for receiving a later order')->rows(2)->required()
+                        ->helperText($this->outOfSequenceWarningBody($warnings));
                 }
 
-                return [
-                    Textarea::make('out_of_sequence_reason')->label('Reason for receiving a later order')->rows(2)->required()
-                        ->helperText($this->outOfSequenceWarningBody($warnings)),
-                ];
+                $fields[] = Radio::make('receipt_destination')
+                    ->label('How should valid receipts be saved?')
+                    ->options([
+                        'shopify' => 'Update CMS and Shopify',
+                        'cms' => 'Save to CMS only',
+                    ])
+                    ->descriptions(['cms' => 'Receipts will wait in the CMS until you push them to Shopify.'])
+                    ->required()
+                    ->in(['shopify', 'cms'])
+                    ->validationMessages(['required' => 'Choose how to save the valid receipts.'])
+                    ->live();
+                $fields[] = Checkbox::make('confirm_shopify_update')
+                    ->label('I have reviewed the valid receipts and am ready to update the CMS and Shopify.')
+                    ->visible(fn (Get $get): bool => $get('receipt_destination') === 'shopify')
+                    ->accepted(fn (Get $get): bool => $get('receipt_destination') === 'shopify')
+                    ->validationMessages(['accepted' => 'You must tick this box before updating Shopify.']);
+
+                return $fields;
             })
             ->action(function (array $data, SupplierOrderCsvService $csv, Actions\Action $action): void {
                 $batch = $this->supplierBatch();
@@ -327,14 +351,27 @@ class ListInventories extends ListRecords
 
                     return;
                 }
+                app(InventoryAccessService::class)->authorizeInventory(Auth::id());
+                $pushToShopify = $batch->type === 'receipt' && ($data['receipt_destination'] ?? null) === 'shopify';
                 try {
-                    $saved = $csv->confirm($batch->uuid, Auth::id(), dispatchReceipts: false, outOfSequenceReason: trim((string) ($data['out_of_sequence_reason'] ?? '')), acceptValidRows: true);
+                    $saved = $csv->confirm($batch->uuid, Auth::id(), dispatchReceipts: $pushToShopify, outOfSequenceReason: trim((string) ($data['out_of_sequence_reason'] ?? '')), acceptValidRows: true);
                 } catch (\Illuminate\Validation\ValidationException $e) {
-                    Notification::make()->title('Rows were not saved')->body(collect($e->errors())->flatten()->implode(' '))->danger()->persistent()->send();
+                    $message = collect($e->errors())->flatten()->implode(' ');
+                    if ($pushToShopify && $batch->fresh()?->status === 'completed') {
+                        $this->notifyReceiptQueueFailure($message);
+
+                        return;
+                    }
+                    Notification::make()->title('Rows were not saved')->body($message)->danger()->persistent()->send();
                     $action->halt();
 
                     return;
                 } catch (Throwable $e) {
+                    if ($pushToShopify && $batch->fresh()?->status === 'completed') {
+                        $this->notifyReceiptQueueFailure($e->getMessage());
+
+                        return;
+                    }
                     Notification::make()->title('Rows were not saved')->body($e->getMessage())->danger()->persistent()->send();
                     $action->halt();
 
@@ -346,7 +383,7 @@ class ListInventories extends ListRecords
 
                     return;
                 }
-                $this->notifyImportResult($saved);
+                $this->notifyImportResult($saved, $pushToShopify);
             });
     }
 
@@ -359,7 +396,14 @@ class ListInventories extends ListRecords
         return ProcurementSupplierImportBatch::query()->where('uuid', $this->supplierImportBatchUuid)->first();
     }
 
-    private function notifyImportResult(ProcurementSupplierImportBatch $batch, ?string $extra = null): void
+    private function notifyReceiptQueueFailure(string $message): void
+    {
+        Notification::make()->title('Receipts saved. Shopify queue needs review.')
+            ->body("Check receipt status in Supplier Orders before retrying. {$message}")
+            ->warning()->persistent()->send();
+    }
+
+    private function notifyImportResult(ProcurementSupplierImportBatch $batch, bool $pushToShopify): void
     {
         $rejected = collect($batch->preview_rows)->filter(fn (array $row): bool => ! ($row['_valid'] ?? false));
         $accepted = collect($batch->preview_rows)->filter(fn (array $row): bool => (bool) ($row['_saved'] ?? false))->count();
@@ -373,13 +417,17 @@ class ListInventories extends ListRecords
             $body .= "\n".$lines."\nDownload the rejected rows from Rejected Imports.";
         }
         if ($batch->type === 'receipt' && $accepted > 0) {
-            $body .= "\nStaged receipts are waiting to be pushed. Shopify is unchanged until you use Push Received To Shopify.";
-        }
-        if (filled($extra) && ! str_contains($body, (string) $extra)) {
-            $body .= "\n".$extra;
+            $body .= $pushToShopify
+                ? "\nValid receipts were saved in the CMS and queued for Shopify."
+                : "\nStaged receipts are waiting to be pushed. Shopify is unchanged until you use Push Received To Shopify.";
         }
         $notification = Notification::make()
-            ->title($accepted > 0 ? ($batch->type === 'order' ? 'Purchase order created' : 'Received quantities staged') : 'No rows saved')
+            ->title(match (true) {
+                $accepted < 1 => 'No rows saved',
+                $batch->type === 'order' => 'Purchase order created',
+                $pushToShopify => 'Received inventory queued',
+                default => 'Received quantities staged',
+            })
             ->body($body)
             ->persistent();
         $accepted > 0 && $rejected->isEmpty() ? $notification->success() : $notification->warning();

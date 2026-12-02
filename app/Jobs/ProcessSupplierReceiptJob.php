@@ -134,7 +134,18 @@ class ProcessSupplierReceiptJob implements ShouldQueue
                 $receipt->source.':receipt',
             );
             $sheets->publishOperational([$line->variant_id]);
-            $receipt->update(['post_process_status' => 'completed', 'processed_at' => now(), 'error' => null]);
+            DB::transaction(function () use ($receipt): void {
+                $committed = ProcurementSupplierReceipt::query()->lockForUpdate()->findOrFail($receipt->id);
+                $committed->fill([
+                    'post_process_status' => 'completed',
+                    'processed_at' => $committed->processed_at ?? now(),
+                    'error' => null,
+                ]);
+                if (config('google_sheets.incoming_stock_tracker_enabled')) {
+                    $committed->incoming_tracker_status ??= 'pending';
+                }
+                $committed->save();
+            });
         } catch (\Throwable $e) {
             $receipt->update(['post_process_status' => 'failed', 'error' => $e->getMessage()]);
             throw $e;

@@ -425,7 +425,7 @@ final class NewProductDraftCsvImporter
                 $seoRules = [
                     'draft_seo_title' => [
                         'label' => 'SEO title',
-                        'min' => StyleProfile::SEO_TITLE_RECOMMENDED_MIN,
+                        'min' => 20,
                         'max' => StyleProfile::SEO_TITLE_RECOMMENDED_MAX,
                     ],
                     'draft_seo_description' => [

@@ -433,7 +433,7 @@ it('reviews the LA2599Test3 paste and saves only the four valid rows after confi
         ->and($lines()->where('sku', 'EBBM02TEST01')->exists())->toBeFalse();
 });
 
-it('stages a receipt only after the review modal is confirmed', function () {
+it('requires a destination and stages a receipt when CMS only is selected', function () {
     Bus::fake();
     Http::fake();
     config(['google_sheets.enabled' => false]);
@@ -445,10 +445,47 @@ it('stages a receipt only after the review modal is confirmed', function () {
     $review = Livewire\Livewire::test(ListInventories::class)->set('activeTab', 'orders')
         ->callAction('pasteSupplierReceipts', data: ['pasted_rows' => $rows])
         ->assertActionMounted('reviewSupplierImport')
-        ->assertSee('Confirm & Stage Valid Receipts');
+        ->assertSee('Review received orders')
+        ->assertSee('2 submitted, 1 valid, 1 rejected')
+        ->assertSee('MISSING');
     expect(ProcurementSupplierReceipt::count())->toBe(0);
-    $review->callMountedAction()->assertNotified('Received quantities staged');
+    $review->callMountedAction()->assertHasActionErrors(['receipt_destination' => 'required']);
+    expect(ProcurementSupplierReceipt::count())->toBe(0);
+    $review->setActionData(['receipt_destination' => 'cms'])
+        ->assertSee('Confirm and Save to CMS')
+        ->callMountedAction()->assertNotified('Received quantities staged');
     expect(ProcurementSupplierReceipt::query()->where('status', 'pending')->value('quantity_received'))->toBe(2);
+    Bus::assertNotDispatched(ProcessSupplierReceiptJob::class);
+    Http::assertNothingSent();
+});
+
+it('requires the Shopify checkbox and queues only the valid receipt after confirmation', function () {
+    Bus::fake();
+    Http::fake();
+    config(['google_sheets.enabled' => false, 'services.shopify.inventory_location_id' => 'gid://shopify/Location/1']);
+    $actor = inventoryAuthorizedUser();
+    $this->actingAs($actor);
+    $variant = procurementFixVariant('RCPT-PUSH');
+    app(SupplierOrderService::class)->createForVariant($variant, 'PO-PUSH', 10, '2026-11-10', $actor->id);
+    $rows = "Order ID\tSKU\tQuantity Received\nPO-PUSH\tRCPT-PUSH\t2\nPO-PUSH\tMISSING\t1\n";
+    $review = Livewire\Livewire::test(ListInventories::class)->set('activeTab', 'orders')
+        ->callAction('pasteSupplierReceipts', data: ['pasted_rows' => $rows])
+        ->assertActionMounted('reviewSupplierImport')
+        ->setActionData(['receipt_destination' => 'shopify'])
+        ->assertSee('Confirm and Update Shopify')
+        ->callMountedAction()
+        ->assertHasActionErrors(['confirm_shopify_update' => 'accepted']);
+    expect(ProcurementSupplierReceipt::count())->toBe(0);
+    Bus::assertNotDispatched(ProcessSupplierReceiptJob::class);
+
+    $review->setActionData(['receipt_destination' => 'shopify', 'confirm_shopify_update' => true])
+        ->callMountedAction()
+        ->assertNotified('Received inventory queued');
+    $receipt = ProcurementSupplierReceipt::sole();
+    expect($receipt->quantity_received)->toBe(2)
+        ->and(data_get($receipt->receiving_authorization, 'actor_id'))->toBe($actor->id);
+    Bus::assertDispatchedTimes(ProcessSupplierReceiptJob::class, 1);
+    Bus::assertDispatched(ProcessSupplierReceiptJob::class, fn ($job) => $job->receiptId === $receipt->id);
     Http::assertNothingSent();
 });
 
@@ -478,7 +515,8 @@ it('keeps the review open with an error when a receipt is no longer valid', func
         ->callAction('pasteSupplierReceipts', data: ['pasted_rows' => $rows])
         ->assertActionMounted('reviewSupplierImport');
     app(SupplierReceiptService::class)->create($line, 3, 'concurrent-ui', $actor->id, dispatch: false);
-    $review->callMountedAction()->assertNotified('Rows were not saved');
+    $review->setActionData(['receipt_destination' => 'cms'])
+        ->callMountedAction()->assertNotified('Rows were not saved');
     expect($line->receipts()->count())->toBe(1)
         ->and(\App\Models\ProcurementSupplierImportBatch::query()->latest('id')->value('status'))->toBe('previewed');
 });

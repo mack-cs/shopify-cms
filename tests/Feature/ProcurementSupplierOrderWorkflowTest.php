@@ -34,6 +34,101 @@ use Illuminate\Validation\ValidationException;
 
 uses(RefreshDatabase::class);
 
+it('updates only the tracker receipt cells and retries without changing stock receipts', function (): void {
+    config([
+        'google_sheets.incoming_stock_tracker_enabled' => true,
+        'google_sheets.incoming_stock_tracker_spreadsheet_id' => 'test-tracker',
+        'google_sheets.incoming_stock_tracker_tab' => 'Stock Tracker',
+    ]);
+    $this->mock(\App\Services\GoogleSheets\GoogleServiceAccountTokenProvider::class)
+        ->shouldReceive('token')->andReturn('test-token');
+    $variant = supplierWorkflowVariant('TRACKER-SKU');
+    $line = app(SupplierOrderService::class)->createForVariant($variant, 'PO-TRACKER', 10, '2026-11-30');
+    $otherOrder = app(SupplierOrderService::class)->createForVariant($variant, 'PO-OTHER', 10, '2026-11-30');
+    $otherSku = app(SupplierOrderService::class)
+        ->createForVariant(supplierWorkflowVariant('OTHER-SKU'), 'PO-TRACKER', 10, '2026-11-30', allowExistingOrder: true);
+    $firstUser = User::factory()->create(['name' => 'Mack']);
+    $secondUser = User::factory()->create(['name' => 'Shona']);
+    $service = app(SupplierReceiptService::class);
+    $first = $service->create($line, 3, 'tracker-first', $firstUser->id, dispatch: false);
+    $second = $service->create($line, 4, 'tracker-second', $firstUser->id, dispatch: false);
+    $unrelated = [
+        $service->create($otherOrder, 2, 'tracker-other-order', dispatch: false),
+        $service->create($otherSku, 2, 'tracker-other-sku', dispatch: false),
+    ];
+    foreach ([$first, $second, ...$unrelated] as $receipt) {
+        $receipt->update([
+            'status' => 'succeeded', 'post_process_status' => 'completed',
+            'processed_at' => '2026-11-30 10:00:00', 'incoming_tracker_status' => 'pending',
+        ]);
+    }
+    $second->update(['receiving_authorization' => ['actor_id' => $secondUser->id]]);
+    $managed = ['STOCK RECEIVED', 'Mack', $first->grv_number, '2026-11-30', 3];
+    $writes = 0;
+    $loseResponse = true;
+    $mode = 'unique';
+    $base = ['TRACKER-SKU', 'manual product value', 'PO-TRACKER', 10, '', '', '', '=E4-N4'];
+    \Illuminate\Support\Facades\Http::preventStrayRequests();
+    \Illuminate\Support\Facades\Http::fake(function (\Illuminate\Http\Client\Request $request) use (
+        &$managed, &$writes, &$loseResponse, &$mode, $base
+    ) {
+        expect($request->url())->toContain('/spreadsheets/test-tracker/');
+        if ($request->method() === 'POST') {
+            $key = hash('sha256', json_encode(['test-tracker', 'Stock Tracker', 'TRACKER-SKU', 'PO-TRACKER'], JSON_THROW_ON_ERROR));
+            $competingLock = \Illuminate\Support\Facades\Cache::store('database')->lock('incoming-stock-tracker:'.$key, 660);
+            expect($competingLock->get())->toBeFalse();
+            $writes++;
+            expect($request['valueInputOption'])->toBe('RAW')
+                ->and($request['data'])->toHaveCount(1)
+                ->and($request['data'][0]['range'])->toBe("'Stock Tracker'!J4:N4");
+            $managed = $request['data'][0]['values'][0];
+
+            return \Illuminate\Support\Facades\Http::response([], $loseResponse ? 503 : 200);
+        }
+        if (str_contains($request->url(), 'valueRenderOption=FORMULA')) {
+            return \Illuminate\Support\Facades\Http::response(['values' => [$managed]]);
+        }
+
+        $rows = [['TRACKER-SKU', '', 'PO-OTHER']];
+        $rows[] = $mode === 'missing' ? ['OTHER-SKU', '', 'PO-TRACKER'] : [...$base, ...$managed];
+        $rows[] = $mode === 'duplicate' ? $base : ['OTHER-SKU', '', 'PO-TRACKER'];
+
+        return \Illuminate\Support\Facades\Http::response(['values' => $rows]);
+    });
+    $job = new \App\Jobs\SyncIncomingStockTrackerJob($second->id);
+    $tracker = app(\App\Services\GoogleSheets\IncomingStockTrackerSync::class);
+
+    expect(fn () => $job->handle($tracker))->toThrow(RuntimeException::class);
+    expect($second->fresh()->incoming_tracker_status)->toBe('retrying');
+    $loseResponse = false;
+    $job->handle($tracker);
+    $job->handle($tracker);
+    expect($writes)->toBe(1)
+        ->and($managed)->toBe(['STOCK RECEIVED', 'Mack, Shona', "{$first->grv_number}, {$second->grv_number}", '2026-11-30', 7])
+        ->and($first->fresh()->incoming_tracker_status)->toBe('synced')
+        ->and($second->fresh()->incoming_tracker_status)->toBe('synced')
+        ->and($unrelated[0]->fresh()->incoming_tracker_status)->toBe('pending')
+        ->and($unrelated[1]->fresh()->incoming_tracker_status)->toBe('pending')
+        ->and($line->receipts()->count())->toBe(2)
+        ->and((int) $line->receipts()->sum('quantity_received'))->toBe(7);
+
+    $managed = [];
+    $second->fresh()->update(['incoming_tracker_status' => 'pending']);
+    $job->handle($tracker);
+    expect($second->fresh()->incoming_tracker_status)->toBe('synced')
+        ->and($writes)->toBe(2);
+
+    foreach (['missing' => 'No matching', 'duplicate' => 'Multiple rows', 'unique' => 'GRV unknown'] as $case => $error) {
+        $mode = $case;
+        $managed[2] = 'GRV-EXTERNAL';
+        $second->fresh()->update(['incoming_tracker_status' => 'pending']);
+        $job->handle($tracker);
+        expect($second->fresh()->incoming_tracker_status)->toBe('blocked')
+            ->and($second->fresh()->incoming_tracker_error)->toContain($error)
+            ->and($writes)->toBe(2);
+    }
+});
+
 it('creates an order and updates the CMS-owned outstanding summary', function (): void {
     $variant = supplierWorkflowVariant('ORDER-1');
     $line = app(SupplierOrderService::class)->createForVariant($variant, 'PO-100', 25, '2026-09-15');

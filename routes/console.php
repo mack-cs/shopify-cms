@@ -842,6 +842,42 @@ Artisan::command('procurement:reconcile-supplier-reporting {--dry-run : Preview 
     return self::SUCCESS;
 })->purpose('Reconcile supplier order line statuses and supplier-order reporting summaries from historical receipts.');
 
+Artisan::command('procurement:sync-incoming-stock-tracker {--retry= : Retry a blocked or failed receipt ID}', function (): int {
+    if (! config('google_sheets.incoming_stock_tracker_enabled')) {
+        $this->info('Incoming stock tracker synchronization is disabled.');
+
+        return 0;
+    }
+
+    $receipts = \App\Models\ProcurementSupplierReceipt::query()
+        ->where('status', 'succeeded')->where('post_process_status', 'completed');
+    if (($retry = $this->option('retry')) !== null) {
+        $updated = (clone $receipts)->whereKey($retry)->whereIn('incoming_tracker_status', ['failed', 'blocked'])
+            ->update(['incoming_tracker_status' => 'pending', 'incoming_tracker_error' => null]);
+        if ($updated !== 1) {
+            $this->error('No blocked or failed tracker sync matches that receipt ID.');
+
+            return 1;
+        }
+        $receipts->whereKey($retry);
+    }
+
+    $receipts->whereIn('incoming_tracker_status', ['pending', 'retrying'])->select('id')
+        ->chunkById(100, function ($batch): void {
+            foreach ($batch as $receipt) {
+                \App\Jobs\SyncIncomingStockTrackerJob::dispatch((int) $receipt->id);
+            }
+        });
+
+    return 0;
+})->purpose('Queue committed supplier receipts for incoming stock tracker synchronization');
+
+Schedule::command('procurement:sync-incoming-stock-tracker')
+    ->everyMinute()
+    ->withoutOverlapping()
+    ->onOneServer()
+    ->when(fn (): bool => (bool) config('google_sheets.incoming_stock_tracker_enabled'));
+
 Schedule::command('procurement:remind-pending-receipt-pushes')
     ->everyFiveMinutes()
     ->timezone((string) config('procurement.timezone', 'Africa/Johannesburg'))

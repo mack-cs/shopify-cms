@@ -18,17 +18,22 @@ final class GoogleSheetsClient
     /** @return array<int,array<int,mixed>> */
     public function values(string $tab): array
     {
-        $response = $this->request()->get($this->valuesUrl($this->range($tab, self::DATA_COLUMNS)));
+        return $this->rangeValues($this->range($tab, self::DATA_COLUMNS));
+    }
+
+    public function rangeValues(string $range, ?string $spreadsheetId = null, array $options = []): array
+    {
+        $response = $this->request()->get($this->baseUrl($spreadsheetId).'/values/'.rawurlencode($range), $options);
         $this->ensureSuccess($response->successful(), $response->body(), 'read');
 
         return (array) $response->json('values', []);
     }
 
     /** @param array<int,array{range:string,values:array<int,array<int,mixed>>}> $data */
-    public function batchUpdateValues(array $data): void
+    public function batchUpdateValues(array $data, ?string $spreadsheetId = null): void
     {
         foreach (array_chunk($data, 500) as $chunk) {
-            $response = $this->request()->post($this->baseUrl().'/values:batchUpdate', [
+            $response = $this->request()->post($this->baseUrl($spreadsheetId).'/values:batchUpdate', [
                 'valueInputOption' => 'RAW',
                 'data' => $chunk,
             ]);
@@ -191,9 +196,9 @@ final class GoogleSheetsClient
             ->acceptJson()->asJson()->timeout(max(5, (int) config('google_sheets.timeout_seconds', 60)));
     }
 
-    private function baseUrl(): string
+    private function baseUrl(?string $spreadsheetId = null): string
     {
-        $id = trim((string) config('google_sheets.spreadsheet_id'));
+        $id = trim($spreadsheetId ?? (string) config('google_sheets.spreadsheet_id'));
         if ($id === '') {
             throw new \RuntimeException('GOOGLE_SHEETS_SPREADSHEET_ID is not configured.');
         }

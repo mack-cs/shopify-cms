@@ -994,7 +994,7 @@ it('imports other fields while rejecting incorrectly sized seo values', function
     file_put_contents(
         $path,
         "SKU,Price,SEO Title,SEO Description\n"
-        .'SEO-001,175.00,Too short,'.str_repeat('X', StyleProfile::SEO_DESCRIPTION_RECOMMENDED_MAX + 1)."\n"
+        .'SEO-001,175.00,'.str_repeat('T', 19).','.str_repeat('X', StyleProfile::SEO_DESCRIPTION_RECOMMENDED_MAX + 1)."\n"
     );
 
     $result = app(NewProductDraftCsvImporter::class)->importFromPath($path);
@@ -1005,11 +1005,19 @@ it('imports other fields while rejecting incorrectly sized seo values', function
         ->and($result['invalid_seo_count'])->toBe(2)
         ->and($result['invalid_seo_rows'])->toBe(1)
         ->and($result['seo_corrections'])->toHaveCount(2)
-        ->and($result['seo_corrections'][0])->toContain('Row 2 (SEO-001)', 'SEO title is 9 characters', 'required 50-60')
+        ->and($result['seo_corrections'][0])->toContain('Row 2 (SEO-001)', 'SEO title is 19 characters', 'required 20-60')
         ->and($result['seo_corrections'][1])->toContain('SEO description is 161 characters', 'required 150-160')
         ->and($draft->fresh()->variant_price)->toBe('175.00')
         ->and($profile->draft_seo_title)->toBe($existingTitle)
         ->and($profile->draft_seo_description)->toBe($existingDescription);
+
+    $minimumTitle = str_repeat('T', 20);
+    file_put_contents($path, "SKU,SEO Title\nSEO-001,{$minimumTitle}\n");
+
+    $result = app(NewProductDraftCsvImporter::class)->importFromPath($path);
+
+    expect($result['invalid_seo_count'])->toBe(0)
+        ->and($profile->fresh()->draft_seo_title)->toBe($minimumTitle);
 
     @unlink($path);
 });
