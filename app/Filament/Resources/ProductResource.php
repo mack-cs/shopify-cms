@@ -2269,19 +2269,25 @@ class ProductResource extends Resource
                     ->modalHeading('Launch products on Shopify')
                     ->modalDescription('Approval does not publish a product. Launch sets ACTIVE status and the sales channels you select, and it applies approved inventory only when Shopify stock still matches the CMS.')
                     ->modalWidth('6xl')
+                    ->modalSubmitAction(fn () => self::launchPublicationOptions() === [] ? false : null)
                     ->form(function ($livewire): array {
                         $records = $livewire->getSelectedTableRecords();
+                        $publications = self::launchPublicationOptions();
 
                         return [
                             Placeholder::make('launch_review')
                                 ->label('Review')
                                 ->content(new HtmlString(self::launchPreviewHtml($records))),
-                            CheckboxList::make('publication_ids')
-                                ->label('Sales channels')
-                                ->options(self::launchPublicationOptions())
-                                ->required()
-                                ->columns(1)
-                                ->helperText('ACTIVE status and publication are confirmed separately. A product is not reported as launched until Shopify confirms both.'),
+                            $publications === []
+                                ? Placeholder::make('launch_channels_unavailable')
+                                    ->label('Sales channels unavailable')
+                                    ->content('Configure PRODUCT_LAUNCH_PUBLICATIONS with Shopify publication IDs before launching products.')
+                                : CheckboxList::make('publication_ids')
+                                    ->label('Sales channels')
+                                    ->options($publications)
+                                    ->required()
+                                    ->columns(1)
+                                    ->helperText('ACTIVE status and publication are confirmed separately. A product is not reported as launched until Shopify confirms both.'),
                         ];
                     })
                     ->action(function (Collection $records, array $data) {
