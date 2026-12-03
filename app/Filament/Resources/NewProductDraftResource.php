@@ -8830,7 +8830,6 @@ class NewProductDraftResource extends Resource
                 continue;
             }
 
-            app(StyleEditSelection::class)->assertClassified($record);
             $updates = [];
             if (NewProductDraft::supportsShopifySyncWarningsColumn()) {
                 $updates['shopify_sync_warnings'] = null;
@@ -8841,13 +8840,11 @@ class NewProductDraftResource extends Resource
                     continue;
                 }
 
-                $updates[$field] = self::draftWarningResolvedValue(
+                $updates[$field] = self::shopifyWarningValueForDraft(
+                    $record,
                     $field,
                     (string) ($warning['shopify_value'] ?? '')
                 );
-                if ($field === 'tags' && StyleEditSelection::enabled()) {
-                    $updates[$field] = app(StyleEditSelection::class)->apply($updates[$field], StyleEditSelection::looks($record->tags));
-                }
             }
 
             if (empty($updates)) {
@@ -8890,7 +8887,6 @@ class NewProductDraftResource extends Resource
                 continue;
             }
 
-            app(StyleEditSelection::class)->assertClassified($record);
             NewProductDraft::withoutEvents(function () use ($record): void {
                 $updates = [];
 
@@ -8935,8 +8931,6 @@ class NewProductDraftResource extends Resource
         if (!is_array($warning)) {
             return ['resolved' => false, 'synced' => false];
         }
-        app(StyleEditSelection::class)->assertClassified($record);
-
         $remainingWarnings = array_values(array_filter(
             $warnings,
             static fn (array $item): bool => trim((string) ($item['field'] ?? '')) !== $field
@@ -8944,14 +8938,12 @@ class NewProductDraftResource extends Resource
 
         if ($strategy === 'shopify') {
             $updates = [
-                $field => self::draftWarningResolvedValue(
+                $field => self::shopifyWarningValueForDraft(
+                    $record,
                     $field,
                     (string) ($warning['shopify_value'] ?? '')
                 ),
             ];
-            if ($field === 'tags' && StyleEditSelection::enabled()) {
-                $updates[$field] = app(StyleEditSelection::class)->apply($updates[$field], StyleEditSelection::looks($record->tags));
-            }
 
             if (NewProductDraft::supportsShopifySyncWarningsColumn()) {
                 $updates['shopify_sync_warnings'] = $remainingWarnings === [] ? null : $remainingWarnings;
@@ -8987,6 +8979,19 @@ class NewProductDraftResource extends Resource
         }
 
         return ['resolved' => false, 'synced' => false];
+    }
+
+    private static function shopifyWarningValueForDraft(NewProductDraft $record, string $field, string $value): mixed
+    {
+        $resolved = self::draftWarningResolvedValue($field, $value);
+        if ($field === 'tags' && StyleEditSelection::enabled()) {
+            $selection = app(StyleEditSelection::class);
+            if ($selection->selected($record) !== []) {
+                return $selection->apply($resolved, StyleEditSelection::looks($record->tags));
+            }
+        }
+
+        return $resolved;
     }
 
     private static function draftWarningResolvedValue(string $field, string $value): mixed

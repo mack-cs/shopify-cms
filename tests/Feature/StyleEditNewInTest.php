@@ -108,6 +108,26 @@ it('imports and round trips explicit classifications while rejecting missing and
     expect($selection->selected($draft->fresh()))->toBe([StyleEditSelection::NONE]);
 });
 
+it('clears Shopify warnings without requiring a Shop Your Vibe selection', function (bool $bulk): void {
+    $draft = NewProductDraft::withoutEvents(fn () => NewProductDraft::create([
+        'title' => 'Test bracelet',
+        'tags' => 'draft-tag',
+        'shopify_sync_warnings' => [[
+            'field' => 'tags', 'label' => 'Tags', 'draft_value' => 'draft-tag', 'shopify_value' => 'shopify-tag, one-stse',
+        ]],
+    ]));
+
+    if ($bulk) {
+        $action = new ReflectionMethod(NewProductDraftResource::class, 'applyShopifyWarningValuesToDrafts');
+        expect($action->invoke(null, [$draft]))->toBe(['updated' => 1, 'skipped' => 0]);
+    } else {
+        expect(NewProductDraftResource::resolveSingleShopifyWarning($draft, 'tags', 'shopify')['resolved'])->toBeTrue();
+    }
+
+    expect($draft->fresh()->shopifySyncWarnings())->toBe([])
+        ->and($draft->fresh()->tags)->toBe('shopify-tag, one-stse');
+})->with([true, false]);
+
 it('shows saved Shop Your Vibe looks in Tags and mirrors selection changes', function (): void {
     $role = \Spatie\Permission\Models\Role::findOrCreate(\App\Enums\RolesEnum::Admin->value);
     $this->actingAs(\App\Models\User::factory()->create()->assignRole($role));
