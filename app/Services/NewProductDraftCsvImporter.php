@@ -233,11 +233,20 @@ final class NewProductDraftCsvImporter
                 $data = [];
                 $seoDraftData = [];
                 $payload = [];
+                $styleEditInputs = [];
+                $owner = null;
 
                 foreach ($row as $header => $value) {
                     $normalized = $this->normalizeHeader((string) $header);
                     $value = trim((string) $value);
                     $field = $draftMap[$normalized] ?? null;
+                    if (StyleEditSelection::enabled() && (in_array($normalized, ['shop the style edit', 'shop the style'], true) || $field === 'shop_your_vibe_tags')) {
+                        if ($value !== '') {
+                            $styleEditInputs[] = $value;
+                        }
+
+                        continue;
+                    }
                     if ($field) {
                         $authoritativeNullable = in_array($field, [
                             'variant_price',
@@ -422,6 +431,25 @@ final class NewProductDraftCsvImporter
                 }
 
                 $seoReference = trim((string) ($sku ?: $handle ?: 'unknown product'));
+                if (StyleEditSelection::enabled()) {
+                    $looks = app(StyleEditSelection::class);
+                    try {
+                        $selection = $looks->validate($styleEditInputs[0] ?? null);
+                        foreach (array_slice($styleEditInputs, 1) as $alternate) {
+                            if ($looks->validate($alternate) !== $selection) {
+                                throw $looks->invalid('Conflicting Style Edit columns.');
+                            }
+                        }
+                    } catch (\Illuminate\Validation\ValidationException $exception) {
+                        throw $looks->invalid($seoReference.': '.collect($exception->errors())->flatten()->first());
+                    }
+                    $existing = $draft?->tags ?? $owner->tags ?? null;
+                    $data['tags'] = $looks->apply([
+                        ...TagNormalizer::parseTokens($existing),
+                        ...TagNormalizer::parseTokens($data['tags'] ?? null),
+                    ], $selection);
+                    $payload[StyleEditSelection::KEY] = $looks->decision($selection, $draft, $existing);
+                }
                 $seoRules = [
                     'draft_seo_title' => [
                         'label' => 'SEO title',
@@ -482,9 +510,11 @@ final class NewProductDraftCsvImporter
                         $draft->batch = $draft->batch ?? ('batch'.now()->format('Ymd'));
                     }
                     $draft->payload = $mergedPayload;
-                    $draft->save();
-                    $draft->touch();
-                    $this->syncImportedDraftToProduct($draft, $data, $payload);
+                    if (! StyleEditSelection::enabled() || $draft->isDirty()) {
+                        $draft->save();
+                        $draft->touch();
+                        $this->syncImportedDraftToProduct($draft, $data, $payload);
+                    }
                     $updated++;
                 } else {
                     $data['payload'] = $payload ?: null;

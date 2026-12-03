@@ -91,7 +91,10 @@ CSV);
         ->and($draft->tags)->toContain('all-products');
 });
 
-it('sends an unlisted launch to Shopify with its price inventory seo and image', function (): void {
+it('sends an unlisted launch to Shopify with its price inventory seo and image', function (bool $styleEdit): void {
+    config(['google_sheets.style_edit_enabled' => $styleEdit]);
+    $lookTags = $styleEdit ? ['look-one-stse', 'look-two-stse', 'look-three-stse'] : [];
+    app(\App\Services\StyleEditSelection::class)->discover($lookTags);
     $draft = NewProductDraft::create([
         'sku' => 'LABN3',
         'title' => 'Amethyst Allure',
@@ -118,6 +121,9 @@ it('sends an unlisted launch to Shopify with its price inventory seo and image',
     $draft->refresh();
     expect($draft->status)->toBe('unlisted')
         ->and($draft->tags)->toBe('the-extraordinary-few');
+    if ($styleEdit) {
+        $draft->update(['tags' => implode(', ', ['the-extraordinary-few', ...$lookTags])]);
+    }
 
     $input = null;
     $channelInput = null;
@@ -126,7 +132,7 @@ it('sends an unlisted launch to Shopify with its price inventory seo and image',
     config()->set('services.shopify.api_version', '2026-01');
     config()->set('services.shopify.inventory_location_id', 'gid://shopify/Location/7');
 
-    Http::fake(function ($request) use (&$input, &$channelInput, $draft) {
+    Http::fake(function ($request) use (&$input, &$channelInput, $draft, $lookTags) {
         $query = (string) ($request->data()['query'] ?? '');
         $variables = (array) ($request->data()['variables'] ?? []);
 
@@ -141,6 +147,11 @@ it('sends an unlisted launch to Shopify with its price inventory seo and image',
         }
         if (str_contains($query, 'query VariantsBySku')) {
             return Http::response(['data' => ['productVariants' => ['nodes' => []]]]);
+        }
+        if (str_contains($query, 'query VibeProductTags')) {
+            return Http::response(['data' => ['product' => [
+                'id' => 'gid://shopify/Product/501', 'tags' => ['the-extraordinary-few', ...$lookTags],
+            ]]]);
         }
         if (str_contains($query, 'query SalesChannels')) {
             return Http::response(['data' => ['publications' => [
@@ -195,7 +206,7 @@ it('sends an unlisted launch to Shopify with its price inventory seo and image',
         ->and($result['skipped_not_approved'])->toBe(0)
         ->and($result['failed'])->toBe(0)
         ->and($input['status'])->toBe('UNLISTED')
-        ->and($input['tags'])->toBe(['the-extraordinary-few'])
+        ->and($input['tags'])->toBe(['the-extraordinary-few', ...$lookTags])
         ->and($input['descriptionHtml'])->toBe('A purple bracelet.')
         ->and($input['variants'][0]['price'])->toBe('0.00')
         ->and($input['variants'][0]['inventoryQuantities'][0]['quantity'])->toBe(15)
@@ -208,7 +219,7 @@ it('sends an unlisted launch to Shopify with its price inventory seo and image',
         ])
         ->and($draft->fresh()->handle)->toBe('amethyst-allure')
         ->and($draft->fresh()->published)->toBe('true');
-});
+})->with(['legacy' => [false], 'Style Edit' => [true]]);
 
 it('still blocks a normal draft that has a zero price and no approvals', function (): void {
     $draft = NewProductDraft::create([

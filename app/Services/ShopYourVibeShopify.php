@@ -532,7 +532,12 @@ GQL, ['id' => $gid, 'after' => $after]);
 query VibeProductTags($id: ID!) { product(id: $id) { id tags } }
 GQL, ['id' => $gid]);
 
-        return $data['product'] ?? throw new RuntimeException('This product is no longer available in Shopify.');
+        $product = $data['product'] ?? throw new RuntimeException('This product is no longer available in Shopify.');
+        if (($product['id'] ?? null) === $gid && is_array($product['tags'] ?? null)) {
+            app(StyleEditSelection::class)->discover($product['tags']);
+        }
+
+        return $product;
     }
 
     private function productCard(array $product): array
@@ -563,11 +568,11 @@ GQL, ['id' => $gid]);
         ];
     }
 
-    public function addProductTags(string $gid, array $tags): void
+    public function addProductTags(string $gid, array $tags, ?callable $beforeWrite = null): void
     {
         if (! config('new_in_expiration.enforcement_enabled')
             || ! app(NewInTagClassifier::class)->hasAutoRemove($tags)) {
-            $this->tagMutation('tagsAdd', 'VibeTagsAdd', $gid, $tags);
+            $this->tagMutation('tagsAdd', 'VibeTagsAdd', $gid, $tags, $beforeWrite);
 
             return;
         }
@@ -575,19 +580,26 @@ GQL, ['id' => $gid]);
         app(NewInTagExpirationService::class)->withGuardedTagMutation(
             $gid,
             $tags,
-            function (array $filtered, ?callable $beforeRequest) use ($gid, $tags): void {
+            function (array $filtered, ?callable $beforeRequest) use ($gid, $tags, $beforeWrite): void {
                 if (count($filtered) !== count($tags)) {
                     throw new RuntimeException('New In tags require a verified Shopify creation date within the New In window.');
                 }
 
-                $this->tagMutation('tagsAdd', 'VibeTagsAdd', $gid, $filtered, $beforeRequest);
+                $this->tagMutation('tagsAdd', 'VibeTagsAdd', $gid, $filtered, function () use ($beforeRequest, $beforeWrite): void {
+                    if ($beforeRequest !== null) {
+                        $beforeRequest();
+                    }
+                    if ($beforeWrite !== null) {
+                        $beforeWrite();
+                    }
+                });
             },
         );
     }
 
-    public function removeProductTags(string $gid, array $tags): void
+    public function removeProductTags(string $gid, array $tags, ?callable $beforeWrite = null): void
     {
-        $this->tagMutation('tagsRemove', 'VibeTagsRemove', $gid, $tags);
+        $this->tagMutation('tagsRemove', 'VibeTagsRemove', $gid, $tags, $beforeWrite);
     }
 
     private function tagMutation(string $field, string $operation, string $gid, array $tags, ?callable $beforeRequest = null): void

@@ -46,7 +46,11 @@ final class ShopifyApiImporter
         $metafieldHeaders = $this->metafieldHeaders($headers);
 
         $rowIndex = 0;
+        $styleEditTags = [];
         foreach ($this->fetchProducts() as $product) {
+            foreach (StyleEditSelection::looks((array) ($product['tags'] ?? [])) as $tag) {
+                $styleEditTags[$tag] = $tag;
+            }
             $handle = trim((string) data_get($product, 'handle', ''));
             $shopifyId = trim((string) data_get($product, 'id', ''));
             if ($handle !== '' && $shopifyId !== '') {
@@ -69,6 +73,7 @@ final class ShopifyApiImporter
             $this->storeMetafields($import, $product, $metaobjectMap);
         }
 
+        app(StyleEditSelection::class)->discover(array_values($styleEditTags));
         $this->storeCollections($import);
 
         $this->normalizer->buildNormalizedTables($import);

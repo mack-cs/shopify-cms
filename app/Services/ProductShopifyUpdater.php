@@ -2054,7 +2054,12 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
             $input['descriptionHtml'] = $bodyHtml;
         }
         $pendingTags = null;
-        if ($syncProduct && $this->coreFieldEnabled($coreFields, self::CORE_FIELD_TAGS) && $tagsRaw !== null) {
+        $styleEditDraft = null;
+        if (StyleEditSelection::enabled() && $syncProduct && $this->coreFieldEnabled($coreFields, self::CORE_FIELD_TAGS)) {
+            $styleEditDraft = \App\Models\NewProductDraft::query()->where('shopify_id', $productId)
+                ->whereNotNull('payload->'.StyleEditSelection::KEY)->latest('id')->first();
+        }
+        if (! $styleEditDraft && $syncProduct && $this->coreFieldEnabled($coreFields, self::CORE_FIELD_TAGS) && $tagsRaw !== null) {
             // Defer age filtering until the mutation-target lock is held with $productId.
             $pendingTags = TagNormalizer::parseTokens((string) $tagsRaw);
             $input['tags'] = $pendingTags;
@@ -2106,6 +2111,13 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
             if (! empty($candidates)) {
                 $input['category'] = $candidates[0];
             }
+        }
+
+        if ($styleEditDraft) {
+            if (StyleEditSelection::looks($product->tags) !== StyleEditSelection::looks($styleEditDraft->tags)) {
+                throw new \RuntimeException('Style Edit tags differ between the approved product and its draft. Review the draft before publishing.');
+            }
+            app(StyleEditPublisher::class)->publish($styleEditDraft, $productId);
         }
 
         if (count($input) > 1) {

@@ -280,6 +280,9 @@ final class NewProductDraftAssignmentService
         array $selectedColumns
     ): string {
         $headers = ['Handle'];
+        if (StyleEditSelection::enabled() && ! in_array('style_edit', $contextColumns, true)) {
+            $contextColumns[] = 'style_edit';
+        }
 
         foreach ($contextColumns as $key) {
             $definition = $this->allColumns()[$key] ?? null;
@@ -362,6 +365,7 @@ final class NewProductDraftAssignmentService
             'google_product_category' => trim((string) ($draft->google_product_category ?? '')),
             'color_string' => trim((string) ($draft->color_string ?? '')),
             'tags' => trim((string) ($draft->tags ?? '')),
+            'style_edit' => implode(', ', app(StyleEditSelection::class)->selected($draft)),
             'body_html' => trim((string) ($draft->body_html ?? '')),
             'variant_price' => trim((string) ($draft->variant_price ?? '')),
             'variant_compare_at_price' => trim((string) ($draft->variant_compare_at_price ?? '')),
@@ -528,6 +532,7 @@ final class NewProductDraftAssignmentService
             'google_product_category' => ['label' => 'Google Product Category'],
             'color_string' => ['label' => 'Colors'],
             'tags' => ['label' => 'Tags'],
+            ...(StyleEditSelection::enabled() ? ['style_edit' => ['label' => StyleEditSelection::HEADER]] : []),
             'published' => ['label' => 'Published'],
         ];
     }

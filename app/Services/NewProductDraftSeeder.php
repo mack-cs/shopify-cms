@@ -314,6 +314,25 @@ final class NewProductDraftSeeder
         $skipFields = ['created_by'];
         $nonWarningFields = ['origin', 'payload', 'image_url', 'image_path', 'batch'];
 
+        $styleEdit = StyleEditSelection::enabled() ? data_get($draft->payload, StyleEditSelection::KEY) : null;
+        if (is_array($styleEdit)) {
+            $desired = StyleEditSelection::looks($draft->tags);
+            $remote = StyleEditSelection::looks($data['tags'] ?? null);
+            if ($desired === ($styleEdit['baseline'] ?? $desired) && empty($styleEdit['pending']) && ! isset($styleEdit['attempt'])) {
+                $changes['tags'] = app(StyleEditSelection::class)->apply($draft->tags ?? ($data['tags'] ?? null), $remote);
+                if ($changes['tags'] === $draft->tags) {
+                    unset($changes['tags']);
+                }
+                if ($remote !== $desired) {
+                    $styleEdit['baseline'] = $remote;
+                    $styleEdit['none'] = false;
+                    $changes['payload'] = array_replace($draft->payload ?? [], [StyleEditSelection::KEY => $styleEdit]);
+                }
+            }
+            // Keep the saved classification and retry evidence through inbound mirroring.
+            unset($data['tags'], $data['payload']);
+        }
+
         foreach ($data as $key => $incomingValue) {
             if ($draft->hasCsvPriceOverride($key)) {
                 continue;

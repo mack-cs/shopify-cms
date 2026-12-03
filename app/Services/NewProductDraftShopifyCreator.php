@@ -278,6 +278,7 @@ final class NewProductDraftShopifyCreator
      */
     private function updateUnlistedProduct(NewProductDraft $draft): array
     {
+        app(StyleEditSelection::class)->assertClassified($draft);
         $remote = $this->existingProductForUpdate($draft);
         if ($remote === null) {
             return [
@@ -293,8 +294,12 @@ final class NewProductDraftShopifyCreator
         $tags = TagNormalizer::parseTokens((string) ($draft->tags ?? ''));
 
         $input = $this->unlistedUpdateInput($draft, $remote);
+        if (StyleEditSelection::enabled()) {
+            unset($input['tags']);
+            $tags = [];
+        }
         $send = fn (array $variables, ?callable $beforeRequest = null): array =>
-            $this->client->graphql($this->productSetMutation(false), ['input' => $variables], $beforeRequest);
+            $this->client->graphql($this->productSetMutation(false), ['input' => $variables], $this->styleEditVersionGuard($draft) ?? $beforeRequest);
         $data = $tags === [] ? $send($input) : app(NewInTagExpirationService::class)->withGuardedTagMutation(
             $remoteId,
             $tags,
@@ -325,6 +330,10 @@ final class NewProductDraftShopifyCreator
         }
 
         $productId = trim((string) data_get($payload, 'product.id', $remoteId));
+
+        if (StyleEditSelection::enabled()) {
+            app(StyleEditPublisher::class)->publish($draft, $productId);
+        }
 
         return [
             'error' => null,
@@ -480,6 +489,7 @@ GQL;
      */
     private function createProduct(NewProductDraft $draft): array
     {
+        app(StyleEditSelection::class)->assertClassified($draft);
         $this->ensureDraftIdentifierDefinition();
 
         $existing = $this->findProductForDraft($draft);
@@ -505,7 +515,7 @@ GQL;
             if ($this->sendsInventory($draft)) {
                 $variables['locationId'] = $this->inventoryLocationId();
             }
-            $data = $this->client->graphql($this->productSetMutation($this->sendsInventory($draft)), $variables);
+            $data = $this->client->graphql($this->productSetMutation($this->sendsInventory($draft)), $variables, $this->styleEditVersionGuard($draft));
         } catch (\Throwable $e) {
             $recovered = $this->findProductForDraft($draft);
             if (is_array($recovered)) {
@@ -541,6 +551,9 @@ GQL;
 
         $this->clearManualReview($draft);
         $this->recordInitialInventory($draft);
+        if (StyleEditSelection::enabled()) {
+            app(StyleEditPublisher::class)->confirmCreation($draft, (string) $product['id']);
+        }
 
         return $this->finishUnlistedLaunch($draft, $product);
     }
@@ -569,6 +582,21 @@ GQL;
             relatedType: NewProductDraft::class,
             relatedId: (int) $draft->id,
         ));
+    }
+
+    private function styleEditVersionGuard(NewProductDraft $draft): ?callable
+    {
+        if (! StyleEditSelection::enabled()) {
+            return null;
+        }
+
+        $version = (int) ($draft->approval_version ?? 1);
+
+        return function () use ($draft, $version): void {
+            if ((int) NewProductDraft::query()->whereKey($draft->id)->value('approval_version') !== $version) {
+                throw new \RuntimeException('The draft changed before the Shopify write. Review the current draft before publishing.');
+            }
+        };
     }
 
     private function availablePrice(NewProductDraft $draft): ?string
@@ -655,6 +683,9 @@ GQL;
         }
 
         $tags = TagNormalizer::parseTokens((string) ($draft->tags ?? ''));
+        if (StyleEditSelection::enabled()) {
+            $tags = array_values(array_diff($tags, ['no-applicable-look']));
+        }
         if ($tags !== []) {
             $input['tags'] = $tags;
         }
@@ -825,6 +856,9 @@ GQL;
         }
 
         $this->clearManualReview($draft);
+        if (StyleEditSelection::enabled()) {
+            app(StyleEditPublisher::class)->publish($draft, (string) $product['id']);
+        }
 
         return $this->finishUnlistedLaunch($draft, $product);
     }

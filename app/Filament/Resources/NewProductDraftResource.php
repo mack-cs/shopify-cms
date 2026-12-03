@@ -2,6 +2,8 @@
 
 namespace App\Filament\Resources;
 
+use App\Services\StyleEditSelection;
+
 use App\Enums\RolesEnum;
 use App\Filament\Resources\ProductResource;
 use App\Filament\Resources\NewProductDraftResource\RelationManagers;
@@ -813,13 +815,24 @@ class NewProductDraftResource extends Resource
                                 ->searchable()
                                 ->reactive()
                                 ->preload()
-                                ->options(fn () => Tag::query()
-                                    ->orderBy('name')
-                                    ->pluck('name', 'name')
-                                    ->all())
-                                ->afterStateUpdated(function (Select $component, $state, callable $set): void {
+                                ->options(function (Get $get): array {
+                                    $options = Tag::query()
+                                        ->when(StyleEditSelection::enabled(), fn ($query) => $query->whereRaw('LOWER(name) NOT LIKE ?', ['%-stse']))
+                                        ->orderBy('name')->pluck('name', 'name')->all();
+
+                                    if (StyleEditSelection::enabled()) {
+                                        $looks = StyleEditSelection::looks(self::normalizeTagList($get('tags')));
+                                        $options += array_combine($looks, $looks);
+                                    }
+
+                                    return $options;
+                                })
+                                ->afterStateUpdated(function ($state, callable $set, Get $get): void {
                                     $values = is_array($state) ? $state : [];
                                     $normalized = TagNormalizer::parseTokens(implode(', ', $values));
+                                    if (StyleEditSelection::enabled()) {
+                                        $normalized = self::tagsWithStyleEditSelection($normalized, $get('style_edit_selection'));
+                                    }
                                     if ($normalized !== $values) {
                                         $set('tags', $normalized);
                                     }
@@ -1370,7 +1383,43 @@ class NewProductDraftResource extends Resource
                             return 'This product already exists. Image is read-only here and synced product images take priority.';
                         })
                         ->visible(fn (Get $get, ?NewProductDraft $record): bool => self::draftImageLocked($get, $record)),
+                    self::styleEditSelect()
+                        ->live()
+                        ->afterStateHydrated(function (Select $component, ?NewProductDraft $record, Get $get, callable $set): void {
+                            $selection = app(StyleEditSelection::class)->formSelection($record);
+                            $component->state($selection);
+                            if (StyleEditSelection::enabled()) {
+                                $set('tags', self::tagsWithStyleEditSelection($get('tags'), $selection));
+                            }
+                        })
+                        ->afterStateUpdated(fn ($state, Get $get, callable $set) => $set(
+                            'tags', self::tagsWithStyleEditSelection($get('tags'), $state)
+                        ))
+                        ->hintAction(FormAction::make('reviewShopifyStyleEdit')
+                            ->label('Review Shopify looks')
+                            ->visible(fn (?NewProductDraft $record): bool => filled($record?->shopify_id))
+                            ->requiresConfirmation()
+                            ->modalDescription('Review the current Shopify look tags. To use them as the new baseline, confirm and save your classification again.')
+                            ->action(function (NewProductDraft $record, callable $set, Get $get): void {
+                                $remote = app(\App\Services\StyleEditPublisher::class)->remoteTags($record->shopify_id);
+                                $current = StyleEditSelection::looks($remote);
+                                $set('reviewed_shopify_style_edit_evidence', \Illuminate\Support\Facades\Crypt::encrypt([
+                                    'draft' => $record->id, 'gid' => $record->shopify_id,
+                                    'version' => $record->approval_version, 'looks' => $current,
+                                ]));
+                                $set('style_edit_selection', $current);
+                                $set('tags', self::tagsWithStyleEditSelection($get('tags'), $current));
+                                Notification::make()->title('Shopify looks loaded')
+                                    ->body($current === [] ? 'Shopify has no Style Edit tags.' : implode(', ', $current))
+                                    ->success()->send();
+                            })),
+                    Forms\Components\Hidden::make('reviewed_shopify_style_edit_evidence'),
+                    Forms\Components\Toggle::make('reviewed_shopify_style_edit')
+                        ->label('Use current Shopify looks as the publishing baseline')
+                        ->helperText('Review Shopify looks first. Save your intended selection to request approval against the current Shopify state.')
+                        ->visible(fn (?NewProductDraft $record): bool => StyleEditSelection::enabled() && filled($record?->shopify_id)),
                     Select::make('shop_your_vibe_collections')
+                        ->visible(fn (): bool => ! StyleEditSelection::enabled())
                         ->label('Shop Your Vibe')->multiple()->searchable()->preload()->live()->dehydrated(false)
                         ->placeholder('Select Shop Your Vibe collections')
                         ->helperText('Choose vibes for this collection or vendor. Use Refresh vibes to load the latest Shopify choices. Greyed-out choices need a membership tag configured in Shop Your Vibe.')
@@ -4223,7 +4272,14 @@ class NewProductDraftResource extends Resource
                     ])
                     ->action(function (array $data, NewProductDraftCsvImporter $importer): void {
                         $path = Storage::disk('local')->path($data['file']);
-                        $result = $importer->importFromPath($path);
+                        try {
+                            $result = $importer->importFromPath($path);
+                        } catch (ValidationException $exception) {
+                            self::sendNotification(Notification::make()->title('New Products import needs review')
+                                ->body(collect($exception->errors())->flatten()->implode(' '))->danger()->persistent());
+
+                            return;
+                        }
 
                         $referenceParts = [];
                         if (($result['resolved_product_references'] ?? 0) > 0) {
@@ -4324,7 +4380,14 @@ class NewProductDraftResource extends Resource
                     ])
                     ->action(function (array $data, NewProductDraftCsvImporter $importer): void {
                         $path = Storage::disk('local')->path($data['file']);
-                        $result = $importer->importFromPath($path, unlistedLaunch: true);
+                        try {
+                            $result = $importer->importFromPath($path, unlistedLaunch: true);
+                        } catch (ValidationException $exception) {
+                            self::sendNotification(Notification::make()->title('New Products import needs review')
+                                ->body(collect($exception->errors())->flatten()->implode(' '))->danger()->persistent());
+
+                            return;
+                        }
                         $failedSkus = array_values(array_filter(
                             $result['failed_skus'] ?? [],
                             fn (mixed $sku): bool => is_string($sku) && trim($sku) !== ''
@@ -4465,6 +4528,9 @@ class NewProductDraftResource extends Resource
                         ->modalHeading('Mark selected products as New In?')
                         ->modalDescription('Adds new-arrivals, new-in, newbies, and the matching collection or stack new-in tag while preserving all existing tags.')
                         ->action(function ($records, NewInTagService $service): void {
+                            foreach ($records as $record) {
+                                app(StyleEditSelection::class)->assertClassified($record);
+                            }
                             $result = $service->markDrafts($records);
 
                             self::sendNotification(Notification::make()
@@ -4665,6 +4731,11 @@ class NewProductDraftResource extends Resource
                                     continue;
                                 }
 
+                                if (StyleEditSelection::enabled() && app(StyleEditSelection::class)->selected($record) === []) {
+                                    $partsMissingClassification[] = $record->sku ?: $record->title;
+                                    continue;
+                                }
+
                                 NewProductDraftApproval::create([
                                     'new_product_draft_id' => $record->id,
                                     'user_id' => Auth::id(),
@@ -4674,6 +4745,9 @@ class NewProductDraftResource extends Resource
                             }
 
                             $parts = [];
+                            if (! empty($partsMissingClassification)) {
+                                $parts[] = 'Classify Shop the Style Edit before approval: '.implode(', ', $partsMissingClassification).'.';
+                            }
                             if ($approvedCount > 0) {
                                 $parts[] = "Approved {$approvedCount}.";
                             }
@@ -4716,6 +4790,7 @@ class NewProductDraftResource extends Resource
                                     $skipped++;
                                     continue;
                                 }
+                                app(StyleEditSelection::class)->assertClassified($record);
                                 $record->update([
                                     'unlisted_launch' => true,
                                     'status' => 'unlisted',
@@ -4743,6 +4818,7 @@ class NewProductDraftResource extends Resource
                                 if (! $record instanceof NewProductDraft || ! $record->isUnlistedLaunch()) {
                                     continue;
                                 }
+                                app(StyleEditSelection::class)->assertClassified($record);
                                 $record->update([
                                     'unlisted_launch' => false,
                                     'status' => filled(trim((string) ($record->handle ?? ''))) ? $record->status : 'draft',
@@ -4776,8 +4852,9 @@ class NewProductDraftResource extends Resource
                                 return;
                             }
 
+                            $versions = self::styleEditPublishingVersions($records);
                             app(AsyncJobStateService::class)->markQueued(AsyncJobStateService::NEW_PRODUCT_SHOPIFY_UNLISTED_UPDATE);
-                            NewProductDraftShopifyUnlistedUpdateJob::dispatch($draftIds, (int) Auth::id());
+                            NewProductDraftShopifyUnlistedUpdateJob::dispatch($draftIds, (int) Auth::id(), $versions);
 
                             self::sendNotification(Notification::make()
                                 ->title('Unlisted update queued')
@@ -4801,8 +4878,9 @@ class NewProductDraftResource extends Resource
                                 return;
                             }
 
+                            $versions = self::styleEditPublishingVersions($records);
                             app(AsyncJobStateService::class)->markQueued(AsyncJobStateService::NEW_PRODUCT_SHOPIFY_CREATE);
-                            NewProductDraftShopifyCreateJob::dispatch($draftIds, Auth::id());
+                            NewProductDraftShopifyCreateJob::dispatch($draftIds, Auth::id(), $versions);
 
                             self::sendNotification(Notification::make()
                                 ->title('Shopify create queued')
@@ -6908,6 +6986,10 @@ class NewProductDraftResource extends Resource
      */
     public static function mutateDraftFormData(array $data, ?NewProductDraft $record = null): array
     {
+        $selection = $data['style_edit_selection'] ?? null;
+        $reviewedShopifyLooks = $data['reviewed_shopify_style_edit'] ?? false;
+        $evidence = $data['reviewed_shopify_style_edit_evidence'] ?? null;
+        unset($data['style_edit_selection'], $data['reviewed_shopify_style_edit'], $data['reviewed_shopify_style_edit_evidence']);
         $title = is_string($data['title'] ?? null)
             ? trim($data['title'])
             : trim((string) ($data['title'] ?? ''));
@@ -6927,7 +7009,62 @@ class NewProductDraftResource extends Resource
             $data = self::removeConflictingDraftInputs($data, $record);
         }
 
+        if (StyleEditSelection::enabled()) {
+            $looks = app(StyleEditSelection::class);
+            $selected = $looks->validate($selection);
+            $data['tags'] = $looks->apply($data['tags'] ?? $record?->tags, $selected);
+            $decision = $looks->decision($selected, $record);
+            if ($reviewedShopifyLooks && filled($record?->shopify_id)) {
+                try {
+                    $review = \Illuminate\Support\Facades\Crypt::decrypt((string) $evidence);
+                } catch (\Illuminate\Contracts\Encryption\DecryptException) {
+                    throw $looks->invalid('Review Shopify looks before changing the publishing baseline.');
+                }
+                $remote = app(\App\Services\StyleEditPublisher::class)->remoteTags($record->shopify_id);
+                $current = StyleEditSelection::looks($remote);
+                if ($review !== ['draft' => $record->id, 'gid' => $record->shopify_id,
+                    'version' => $record->approval_version, 'looks' => $current]) {
+                    throw $looks->invalid('Shopify or this draft changed. Review Shopify looks again.');
+                }
+                $decision = ['none' => $selected === [], 'baseline' => $current, 'pending' => true];
+            }
+            $data['payload'] = array_replace($record?->payload ?? [], $data['payload'] ?? [], [
+                StyleEditSelection::KEY => $decision,
+            ]);
+        }
+
         return $data;
+    }
+
+    private static function tagsWithStyleEditSelection(mixed $tags, mixed $selection): array
+    {
+        return TagNormalizer::parseTokens(app(StyleEditSelection::class)->apply(
+            self::normalizeTagList($tags),
+            StyleEditSelection::looks(is_array($selection) ? $selection : []),
+        ));
+    }
+
+    public static function styleEditSelect(): Select
+    {
+        return Select::make('style_edit_selection')
+            ->label('Shop Your Vibe')->multiple()->searchable()->preload()
+            ->placeholder('Select Shop Your Vibe looks')
+            ->options(fn (): array => app(StyleEditSelection::class)->options())
+            ->visible(fn (): bool => StyleEditSelection::enabled())
+            ->required(fn (): bool => StyleEditSelection::enabled());
+    }
+
+    private static function styleEditPublishingVersions(iterable $records): array
+    {
+        $versions = [];
+        if (StyleEditSelection::enabled()) {
+            foreach ($records as $record) {
+                app(StyleEditSelection::class)->assertClassified($record);
+                $versions[$record->id] = (int) $record->approval_version;
+            }
+        }
+
+        return $versions;
     }
 
     /**
@@ -7512,6 +7649,15 @@ class NewProductDraftResource extends Resource
         self::applySelectedDraftEdits([$record], $data);
     }
 
+    private static function normalizeDraftQuickEditTags(NewProductDraft $record, mixed $value): ?string
+    {
+        $tags = is_array($value) ? $value : [];
+
+        return StyleEditSelection::enabled()
+            ? app(StyleEditSelection::class)->apply($tags, StyleEditSelection::looks($record->tags))
+            : TagNormalizer::normalizeFromArray($tags);
+    }
+
     private static function applyBulkEditsToDrafts(iterable $records, array $data): void
     {
         $selected = array_keys(array_filter($data['fields'] ?? []));
@@ -7533,6 +7679,7 @@ class NewProductDraftResource extends Resource
                 continue;
             }
 
+            app(StyleEditSelection::class)->assertClassified($record);
             $updates = [];
 
             foreach ($selected as $safeKey) {
@@ -7552,7 +7699,7 @@ class NewProductDraftResource extends Resource
                     $attribute = $field['attribute'];
 
                     if ($attribute === 'tags') {
-                        $updates['tags'] = TagNormalizer::normalizeFromArray(is_array($value) ? $value : []);
+                        $updates['tags'] = self::normalizeDraftQuickEditTags($record, $value);
                         continue;
                     }
 
@@ -7633,6 +7780,7 @@ class NewProductDraftResource extends Resource
                 continue;
             }
 
+            app(StyleEditSelection::class)->assertClassified($record);
             $updates = [];
             $payload = is_array($record->payload) ? $record->payload : [];
             $styleProfileUpdates = [];
@@ -7695,7 +7843,7 @@ class NewProductDraftResource extends Resource
                 }
 
                 if ($attribute === 'tags') {
-                    $updates['tags'] = TagNormalizer::normalizeFromArray(is_array($value) ? $value : []);
+                    $updates['tags'] = self::normalizeDraftQuickEditTags($record, $value);
                     continue;
                 }
 
@@ -8682,6 +8830,7 @@ class NewProductDraftResource extends Resource
                 continue;
             }
 
+            app(StyleEditSelection::class)->assertClassified($record);
             $updates = [];
             if (NewProductDraft::supportsShopifySyncWarningsColumn()) {
                 $updates['shopify_sync_warnings'] = null;
@@ -8696,6 +8845,9 @@ class NewProductDraftResource extends Resource
                     $field,
                     (string) ($warning['shopify_value'] ?? '')
                 );
+                if ($field === 'tags' && StyleEditSelection::enabled()) {
+                    $updates[$field] = app(StyleEditSelection::class)->apply($updates[$field], StyleEditSelection::looks($record->tags));
+                }
             }
 
             if (empty($updates)) {
@@ -8738,6 +8890,7 @@ class NewProductDraftResource extends Resource
                 continue;
             }
 
+            app(StyleEditSelection::class)->assertClassified($record);
             NewProductDraft::withoutEvents(function () use ($record): void {
                 $updates = [];
 
@@ -8782,6 +8935,7 @@ class NewProductDraftResource extends Resource
         if (!is_array($warning)) {
             return ['resolved' => false, 'synced' => false];
         }
+        app(StyleEditSelection::class)->assertClassified($record);
 
         $remainingWarnings = array_values(array_filter(
             $warnings,
@@ -8795,6 +8949,9 @@ class NewProductDraftResource extends Resource
                     (string) ($warning['shopify_value'] ?? '')
                 ),
             ];
+            if ($field === 'tags' && StyleEditSelection::enabled()) {
+                $updates[$field] = app(StyleEditSelection::class)->apply($updates[$field], StyleEditSelection::looks($record->tags));
+            }
 
             if (NewProductDraft::supportsShopifySyncWarningsColumn()) {
                 $updates['shopify_sync_warnings'] = $remainingWarnings === [] ? null : $remainingWarnings;
@@ -8884,11 +9041,11 @@ class NewProductDraftResource extends Resource
             ));
             if (!empty($headers)) {
                 $withHandle = array_merge(['SKU', 'Collection Tag'], $headers);
-                return array_values(array_unique($withHandle));
+                return self::styleEditTemplateHeaders(array_values(array_unique($withHandle)));
             }
         }
 
-        return [
+        return self::styleEditTemplateHeaders([
             'SKU',
             'Title',
             'Collection Tag',
@@ -8917,7 +9074,20 @@ class NewProductDraftResource extends Resource
             'Draft Image Alt Text',
             'Complementary products (Finish the Set, And Get One Free)',
             'Complementary Product SKUs',
-        ];
+        ]);
+    }
+
+    private static function styleEditTemplateHeaders(array $headers): array
+    {
+        if (! StyleEditSelection::enabled()) {
+            return $headers;
+        }
+
+        $headers = array_map(fn (string $header): string => preg_match('/^shop your vibe\b/i', trim($header))
+            ? StyleEditSelection::HEADER
+            : $header, $headers);
+
+        return array_values(array_unique([...$headers, StyleEditSelection::HEADER]));
     }
 
     private static function newProductsTemplatePath(): ?string

@@ -64,6 +64,10 @@ final class NewProductDraftRoundtripCsvService
             throw new \InvalidArgumentException('Choose at least one export column.');
         }
 
+        if (StyleEditSelection::enabled() && ! in_array('style_edit', $columns, true)) {
+            $columns[] = 'style_edit';
+        }
+
         $headers = ['Draft ID', 'Handle', 'Shopify ID'];
         foreach ($columns as $key) {
             $headers[] = $columnDefinitions[$key]['label'];
@@ -122,6 +126,7 @@ final class NewProductDraftRoundtripCsvService
             'google_product_category' => trim((string) ($draft->google_product_category ?? '')),
             'color_string' => trim((string) ($draft->color_string ?? '')),
             'tags' => trim((string) ($draft->tags ?? '')),
+            'style_edit' => implode(', ', app(StyleEditSelection::class)->selected($draft)),
             'body_html' => trim((string) ($draft->body_html ?? '')),
             'variant_price' => trim((string) ($draft->variant_price ?? '')),
             'variant_compare_at_price' => trim((string) ($draft->variant_compare_at_price ?? '')),
@@ -172,6 +177,7 @@ final class NewProductDraftRoundtripCsvService
             'google_product_category' => ['label' => 'Google Product Category'],
             'color_string' => ['label' => 'Colors'],
             'tags' => ['label' => 'Tags'],
+            ...(StyleEditSelection::enabled() ? ['style_edit' => ['label' => StyleEditSelection::HEADER]] : []),
             'sku' => ['label' => 'SKU'],
             'variant_price' => ['label' => 'Price'],
             'variant_compare_at_price' => ['label' => 'Compare-at Price'],

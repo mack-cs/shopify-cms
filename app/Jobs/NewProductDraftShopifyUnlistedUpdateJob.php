@@ -27,6 +27,7 @@ class NewProductDraftShopifyUnlistedUpdateJob implements ShouldQueue
     public function __construct(
         private readonly array $draftIds,
         private readonly int $userId,
+        private readonly array $approvalVersions = [],
     ) {}
 
     public function handle(
@@ -37,6 +38,13 @@ class NewProductDraftShopifyUnlistedUpdateJob implements ShouldQueue
             set_time_limit(0);
 
             $drafts = NewProductDraft::query()->whereIn('id', $this->draftIds)->get();
+            if (\App\Services\StyleEditSelection::enabled()) {
+                $versions = $this->approvalVersions ?? [];
+                $drafts = $drafts->filter(fn (NewProductDraft $draft): bool => (int) $draft->approval_version === ($versions[$draft->id] ?? null));
+                if ($drafts->isEmpty()) {
+                    throw new \RuntimeException('Selected drafts changed or were queued before Style Edit. Review and queue the current drafts again.');
+                }
+            }
             if ($drafts->isEmpty()) {
                 return;
             }

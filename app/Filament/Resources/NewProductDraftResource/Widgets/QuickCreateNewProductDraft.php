@@ -100,6 +100,7 @@ class QuickCreateNewProductDraft extends Widget implements HasForms
                             ->action(fn () => $this->createDraft()),
                     ])->columnSpan(['default' => 24, 'xl' => 3])->alignEnd(),
                 ]),
+                NewProductDraftResource::styleEditSelect(),
             ])
             ->statePath('data');
     }
@@ -112,6 +113,8 @@ class QuickCreateNewProductDraft extends Widget implements HasForms
             'title' => $state['title'] ?? null,
             'sku' => $state['sku'] ?? null,
             'image_path' => $state['image_path'] ?? null,
+            'tags' => \App\Services\StyleEditSelection::enabled() ? ($state['tags'] ?? null) : null,
+            'payload' => \App\Services\StyleEditSelection::enabled() ? ($state['payload'] ?? null) : null,
             'status' => 'draft',
             'variant_inventory_policy' => 'deny',
             'variant_fulfillment_service' => 'manual',

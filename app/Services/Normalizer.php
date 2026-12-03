@@ -947,6 +947,9 @@ final class Normalizer
         }
 
         foreach ($tokens as $token) {
+            if (StyleEditSelection::isLook($token)) {
+                continue;
+            }
             $existing = Tag::whereRaw('LOWER(name) = ?', [strtolower($token)])->first();
             if (! $existing) {
                 Tag::create(['name' => $token, 'active' => true]);

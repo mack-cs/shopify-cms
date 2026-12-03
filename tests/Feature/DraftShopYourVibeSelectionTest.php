@@ -21,6 +21,7 @@ uses(RefreshDatabase::class);
 beforeEach(fn () => app()->instance(\App\Contracts\ShopifyGraphqlGateway::class, new \Tests\Support\VibeShopifyFake));
 
 beforeEach(function () {
+    config(['google_sheets.style_edit_enabled' => false]);
     \Illuminate\Support\Facades\Cache::forget('shop-your-vibe-parents:'.config('services.shopify.shop'));
     $this->user = User::factory()->create();
     $import = Import::create(['filename' => 'vibes', 'mode' => 'overwrite', 'status' => 'ready', 'created_by' => $this->user->id]);

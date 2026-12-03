@@ -331,7 +331,7 @@ final class ProductInventorySyncService
 
     private function writeConfirmedInventory(Product $product, Variant $variant, array $remote, ?string $batch, ?int $actor): void
     {
-        $item = $batch === null ? null : InventoryAdjustmentRequestItem::where('variant_id', $variant->id)
+        $item = $batch === null ? null : InventoryAdjustmentRequestItem::with('request')->where('variant_id', $variant->id)
             ->whereHas('request', fn ($q) => $q->where('sync_batch_id', $batch))->first();
         if ($item && (int) data_get($item->shopify_update_result,'write_version',-1) !== (int) $variant->inventory_write_version) {
             throw new \RuntimeException('A newer inventory intent superseded this approval. Review before dispatching stock.');
@@ -355,7 +355,9 @@ final class ProductInventorySyncService
             return;
         }
         $expected = $this->locationOnHand($remote, $location);
-        if ($item && $item->original_inventory_tracked && $item->original_on_hand_quantity !== $expected) {
+        // CSV counts are absolute targets. Compare against the live location count when writing.
+        $isCsvCorrection = $item?->request?->source === 'csv';
+        if ($item && ! $isCsvCorrection && $item->original_inventory_tracked && $item->original_on_hand_quantity !== $expected) {
             throw new \RuntimeException('Shopify stock changed since this count was requested. Review a new adjustment; no write was sent.');
         }
         $intent = app(InventoryWriteIntents::class)->claim($variant, $payload, $batch);

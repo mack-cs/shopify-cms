@@ -85,6 +85,9 @@ final class TagNormalizer
         }
 
         $normalized = strtolower($trimmed);
+        if (StyleEditSelection::isLook($normalized)) {
+            return $normalized;
+        }
         $normalized = str_replace('&', 'and', $normalized);
         $normalized = preg_replace('/[^a-z0-9]+/', '-', $normalized);
         $normalized = preg_replace('/-+/', '-', $normalized);

@@ -605,7 +605,9 @@ class ProductObserver
         }
 
         foreach ($tokens as $token) {
-            Tag::firstOrCreate(['name' => $token], ['active' => true]);
+            if (! \App\Services\StyleEditSelection::isLook($token)) {
+                Tag::firstOrCreate(['name' => $token], ['active' => true]);
+            }
         }
     }
 }

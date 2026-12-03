@@ -96,6 +96,7 @@ final class NewProductDraftStackAssociationImporter
                     continue;
                 }
 
+                app(StyleEditSelection::class)->assertClassified($draft);
                 $current = $this->normalizeProductIds($draft->bundle_product_ids);
                 $componentQuantities = array_map(
                     fn (int $productId): array => [

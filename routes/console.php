@@ -893,6 +893,16 @@ Schedule::command('procurement:sync-incoming-stock-tracker')
     ->onOneServer()
     ->when(fn (): bool => (bool) config('google_sheets.incoming_stock_tracker_enabled'));
 
+Artisan::command('stse:sync-reference', function (): int {
+    app(\App\Services\GoogleSheets\StyleEditReferenceSync::class)->sync();
+    $this->info('Style Edit reference is up to date.');
+
+    return 0;
+})->purpose('Reconcile the New In Style Edit dropdown reference with discovered Shopify tags');
+
+Schedule::command('stse:sync-reference')->everyFiveMinutes()->withoutOverlapping(5)
+    ->when(fn (): bool => \App\Services\StyleEditSelection::enabled());
+
 Schedule::command('procurement:remind-pending-receipt-pushes')
     ->everyFiveMinutes()
     ->timezone((string) config('procurement.timezone', 'Africa/Johannesburg'))
