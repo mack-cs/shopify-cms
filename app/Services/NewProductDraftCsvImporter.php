@@ -48,6 +48,11 @@ final class NewProductDraftCsvImporter
     {
         $csv = Reader::createFromPath($absolutePath);
         $csv->setHeaderOffset(0);
+        $headers = array_map($this->normalizeHeader(...), $csv->getHeader());
+        $uvpOnly = ! $unlistedLaunch
+            && in_array('sku', $headers, true)
+            && array_intersect(['uvp', 'uvp short paragraph'], $headers) !== []
+            && array_diff($headers, ['sku', 'handle', 'uvp', 'uvp short paragraph', 'product', 'live link']) === [];
 
         $draftMap = [
             'draft id' => 'draft_id',
@@ -225,7 +230,8 @@ final class NewProductDraftCsvImporter
             &$prepopulationApplied,
             &$prepopulationUnmatched,
             $pricingBatch,
-            $unlistedLaunch
+            $unlistedLaunch,
+            $uvpOnly
         ): void {
             foreach ($records as $row) {
                 $total++;
@@ -274,10 +280,39 @@ final class NewProductDraftCsvImporter
                     }
                 }
 
+                if ($uvpOnly) {
+                    $sku = $data['sku'] ?? '';
+                    $handle = $data['handle'] ?? '';
+                    $uvp = $data['uvp_short_paragraph'] ?? '';
+                    $matches = NewProductDraft::query()->whereRaw('LOWER(TRIM(sku)) = ?', [strtolower($sku)])
+                        ->orderBy('id')->limit(2)->lockForUpdate()->get();
+                    $draft = $matches->first();
+                    if ($matches->count() > 1) {
+                        $skippedDuplicateSku++;
+                        $this->recordFailedSku($failedSkus, $sku);
+                    } elseif ($sku === '' || $uvp === '' || ! $draft || ($handle !== '' && strcasecmp($handle, (string) $draft->handle) !== 0)) {
+                        $skippedReferenceValidation++;
+                        $this->recordFailedSku($failedSkus, $sku);
+                    } elseif ($draft->isPendingApproval()) {
+                        $skippedPendingApproval++;
+                        $pendingApprovalHandles[] = $draft->handle ?: $sku;
+                    } else {
+                        if ($draft->uvp_short_paragraph !== $uvp) {
+                            NewProductDraft::withoutEvents(fn () => $draft->update([
+                                'uvp_short_paragraph' => $uvp,
+                                'approval_version' => ((int) ($draft->approval_version ?? 1)) + 1,
+                            ]));
+                            $this->syncImportedDraftToProduct($draft, ['uvp_short_paragraph' => $uvp], []);
+                        }
+                        $updated++;
+                    }
+
+                    continue;
+                }
+
                 $data = $this->applyImportedTypeCategoryMapping($data);
                 [$data, $appliedCollectionRule] = $this->applyCollectionPrepopulation($data);
                 $data = $this->mergeImportedTagSources($data);
-                $payload = $this->applyDefaultExtraShopifyPayload($payload);
                 if ($appliedCollectionRule === true) {
                     $prepopulationApplied++;
                 } elseif ($appliedCollectionRule === false) {
@@ -358,6 +393,10 @@ final class NewProductDraftCsvImporter
                     continue;
                 }
 
+                if (! $draft) {
+                    $payload = $this->applyDefaultExtraShopifyPayload($payload);
+                }
+
                 if (array_key_exists('complementary_products', $data) || array_key_exists('complementary_product_skus', $data)) {
                     [$data['complementary_products'], $resolvedCount, $unresolvedCount] = $this->normalizeProductReferenceField(
                         $data['complementary_products'] ?? null,
@@ -431,7 +470,7 @@ final class NewProductDraftCsvImporter
                 }
 
                 $seoReference = trim((string) ($sku ?: $handle ?: 'unknown product'));
-                if (StyleEditSelection::enabled()) {
+                if (StyleEditSelection::enabled() && (! $draft || $styleEditInputs !== [])) {
                     $looks = app(StyleEditSelection::class);
                     try {
                         $selection = $looks->validate($styleEditInputs[0] ?? null);
@@ -449,6 +488,8 @@ final class NewProductDraftCsvImporter
                         ...TagNormalizer::parseTokens($data['tags'] ?? null),
                     ], $selection);
                     $payload[StyleEditSelection::KEY] = $looks->decision($selection, $draft, $existing);
+                } elseif (StyleEditSelection::enabled() && array_key_exists('tags', $data)) {
+                    $data['tags'] = app(StyleEditSelection::class)->apply($data['tags'], StyleEditSelection::looks($draft?->tags));
                 }
                 $seoRules = [
                     'draft_seo_title' => [
@@ -500,16 +541,9 @@ final class NewProductDraftCsvImporter
                 if ($draft) {
                     $mergedPayload = array_merge($draft->payload ?? [], $payload);
                     $draft->fill($data);
-                    if (empty($data['variant_inventory_policy'])) {
-                        $draft->variant_inventory_policy = 'deny';
+                    if ($payload !== []) {
+                        $draft->payload = $mergedPayload;
                     }
-                    if (empty($data['variant_fulfillment_service'])) {
-                        $draft->variant_fulfillment_service = 'manual';
-                    }
-                    if (empty($data['batch'])) {
-                        $draft->batch = $draft->batch ?? ('batch'.now()->format('Ymd'));
-                    }
-                    $draft->payload = $mergedPayload;
                     if (! StyleEditSelection::enabled() || $draft->isDirty()) {
                         $draft->save();
                         $draft->touch();

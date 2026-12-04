@@ -23,6 +23,27 @@ beforeEach(function (): void {
     config(['google_sheets.style_edit_enabled' => true]);
 });
 
+it('imports UVP formatting without reclassifying existing drafts or applying variant defaults', function (): void {
+    $draft = NewProductDraft::withoutEvents(fn () => NewProductDraft::create([
+        'sku' => 'UVP-01', 'handle' => 'test-bracelet', 'title' => 'Test Bracelet', 'tags' => 'custom-tag',
+        'variant_inventory_policy' => 'continue', 'variant_fulfillment_service' => 'custom',
+    ]));
+    $path = tempnam(sys_get_temp_dir(), 'uvp-import-');
+    try {
+        file_put_contents($path, "SKU,Handle,UVP Short Paragraph\nUVP-01,test-bracelet,<p><strong>Test Bracelet</strong> Text.</p>\nUVP-02,missing,<p>Missing.</p>\n");
+        $result = app(NewProductDraftCsvImporter::class)->importFromPath($path);
+        expect($result['updated'])->toBe(1)->and($result['created'])->toBe(0)
+            ->and($result['failed_skus'])->toBe(['UVP-02']);
+        $draft->refresh();
+        expect($draft->uvp_short_paragraph)->toBe('<p><strong>Test Bracelet</strong> Text.</p>')
+            ->and($draft->tags)->toBe('custom-tag')
+            ->and($draft->variant_inventory_policy)->toBe('continue')
+            ->and($draft->variant_fulfillment_service)->toBe('custom');
+    } finally {
+        unlink($path);
+    }
+});
+
 it('discovers unlimited case-insensitive looks without registering unrelated input', function (): void {
     Tag::create(['name' => 'IN-HISTORICAL-stse', 'active' => true]);
     $selection = app(StyleEditSelection::class);
@@ -84,9 +105,12 @@ it('imports and round trips explicit classifications while rejecting missing and
     expect($csv('Shop The Style ', '"three-stse,one-stse,two-stse"')['updated'])->toBe(1);
     expect($draft->fresh()->approval_version)->toBe($version)
         ->and($selection->formSelection($draft->fresh()))->toBe(['one-stse', 'three-stse', 'two-stse']);
+    expect($csv('Description,Shop the Style Edit', 'Updated description,')['updated'])->toBe(1)
+        ->and($draft->fresh()->body_html)->toBe('Updated description');
+    expect($csv('Tags', '"ordinary-tag,forged-stse"')['updated'])->toBe(1)
+        ->and($selection->selected($draft->fresh()))->toBe(['one-stse', 'three-stse', 'two-stse'])
+        ->and($draft->fresh()->tags)->not->toContain('forged-stse');
     foreach ([
-        ['Shop the Style Edit', ''],
-        ['Tags', 'one-stse'],
         ['Shop Your Vibe Tag', 'legacy-shop-your-vibe'],
         ['Shop the Style Edit', 'unknown-stse'],
         ['Shop the Style Edit', '"one-stse,No applicable look"'],
@@ -97,7 +121,7 @@ it('imports and round trips explicit classifications while rejecting missing and
     expect($selection->selected($draft->fresh()))->toHaveCount(3);
     $csv('Shop The Style ', StyleEditSelection::NONE);
     $draft->refresh();
-    expect($draft->tags)->toContain('legacy-shop-your-vibe')
+    expect($draft->tags)->toContain('ordinary-tag')
         ->and($selection->formSelection($draft))->toBe([StyleEditSelection::NONE]);
 
     Storage::fake('public');
@@ -273,7 +297,7 @@ it('updates a classified existing unlisted product using tag deltas and verifies
     Http::fake(function (Request $request) use ($gid, &$tags, &$removals) {
         $query = $request['query'];
         $input = $request['variables']['input'] ?? [];
-        $product = ['id' => $gid, 'handle' => 'style-edit-unlisted', 'variants' => ['nodes' => [[
+        $product = ['id' => $gid, 'handle' => 'style-edit-unlisted', 'status' => 'ACTIVE', 'variants' => ['nodes' => [[
             'id' => 'gid://shopify/ProductVariant/505', 'sku' => 'STSE-UNLISTED',
         ]]]];
         if (str_contains($query, 'query ProductForUnlistedUpdate')) {
@@ -294,10 +318,10 @@ it('updates a classified existing unlisted product using tag deltas and verifies
 
             return Http::response(['data' => ['tagsRemove' => ['node' => ['id' => $gid], 'userErrors' => []]]]);
         }
-        if (str_contains($query, 'query SalesChannels')) {
-            expect($removals)->toBe(1);
+        if (str_contains($query, 'query UnlistedProductPublications')) {
+            expect($removals)->toBe(0);
 
-            return Http::response(['data' => ['publications' => ['nodes' => [], 'pageInfo' => ['hasNextPage' => false]]]]);
+            return Http::response(['data' => ['product' => ['resourcePublicationsV2' => ['nodes' => [], 'pageInfo' => ['hasNextPage' => false]]]]]);
         }
         throw new RuntimeException($query);
     });

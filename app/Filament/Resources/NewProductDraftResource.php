@@ -1669,7 +1669,7 @@ class NewProductDraftResource extends Resource
                                         ->default('false'),
                                     Forms\Components\Toggle::make('unlisted_launch')
                                         ->label('Unlisted launch')
-                                        ->helperText('Super admin only, and off by default. When on, Create in Shopify sends this product as unlisted with its tag, price (including 0), inventory, description, UVP, SEO, and image. If an image is included, Shopify also publishes it to every sales channel. The normal approval rules stay in place while this is off.')
+                                        ->helperText('Super admin only, and off by default. Create in Shopify sets the product to Active with no sales channels and sends its tags, price, inventory, description, UVP, SEO, and image. Turning this off restores the normal approval rules.')
                                         ->visible(fn (): bool => Auth::user()?->hasRole(RolesEnum::SuperAdmin->value) ?? false)
                                         ->dehydrated(fn (): bool => Auth::user()?->hasRole(RolesEnum::SuperAdmin->value) ?? false)
                                         ->default(false)
@@ -4376,7 +4376,7 @@ class NewProductDraftResource extends Resource
                             ->disk('local')
                             ->directory('imports')
                             ->acceptedFileTypes(['text/csv', 'text/plain', 'application/vnd.ms-excel'])
-                            ->helperText('Imports this file as unlisted products. The tag, name, description, UVP, SEO, price, and inventory are saved. Add images on each draft, then use Create in Shopify. The normal Import CSV is unchanged.'),
+                            ->helperText('Imports drafts for the unlisted launch workflow. Add images on each draft, then use Create in Shopify to create Active products with no sales channels.'),
                     ])
                     ->action(function (array $data, NewProductDraftCsvImporter $importer): void {
                         $path = Storage::disk('local')->path($data['file']);
@@ -4839,7 +4839,7 @@ class NewProductDraftResource extends Resource
                         ->color('warning')
                         ->visible(fn (): bool => Auth::user()?->hasRole(RolesEnum::SuperAdmin->value) ?? false)
                         ->requiresConfirmation()
-                        ->modalDescription('Updates drafts that are already in Shopify. It sends the current title, description, tag, price, SEO, UVP, and image, keeps the handle unchanged, leaves the stock quantity alone, keeps the status unlisted, and publishes to every sales channel.')
+                        ->modalDescription('Removes existing sales channel assignments, sets the Shopify product to Active, and sends the current title, description, tags, price, SEO, UVP, and image. The handle and stock quantity stay the same.')
                         ->action(function ($records): void {
                             $draftIds = $records->pluck('id')->all();
                             if ($draftIds === []) {

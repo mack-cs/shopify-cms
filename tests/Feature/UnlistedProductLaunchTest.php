@@ -15,6 +15,8 @@ use Illuminate\Support\Facades\Http;
 
 uses(RefreshDatabase::class);
 
+beforeEach(fn () => config(['google_sheets.style_edit_enabled' => false]));
+
 it('imports the complimentary bracelet file as an unlisted launch without the normal new-product tags', function (): void {
     $path = tempnam(sys_get_temp_dir(), 'unlisted-launch');
     file_put_contents($path, <<<'CSV'
@@ -101,7 +103,7 @@ it('sends an unlisted launch to Shopify with its price inventory seo and image',
         'body_html' => 'A purple bracelet.',
         'uvp_short_paragraph' => 'Rich colour.',
         'tags' => 'the-extraordinary-few, new-in, all-products',
-        'status' => 'active',
+        'status' => 'unlisted',
         'published' => 'false',
         'variant_price' => 0,
         'variant_inventory_qty' => 15,
@@ -153,19 +155,19 @@ it('sends an unlisted launch to Shopify with its price inventory seo and image',
                 'id' => 'gid://shopify/Product/501', 'tags' => ['the-extraordinary-few', ...$lookTags],
             ]]]);
         }
-        if (str_contains($query, 'query SalesChannels')) {
-            return Http::response(['data' => ['publications' => [
+        if (str_contains($query, 'query UnlistedProductPublications')) {
+            return Http::response(['data' => ['product' => ['resourcePublicationsV2' => [
                 'nodes' => [
-                    ['id' => 'gid://shopify/Publication/1'],
-                    ['id' => 'gid://shopify/Publication/2'],
+                    ['publication' => ['id' => 'gid://shopify/Publication/1']],
+                    ['publication' => ['id' => 'gid://shopify/Publication/2']],
                 ],
                 'pageInfo' => ['hasNextPage' => false, 'endCursor' => null],
-            ]]]);
+            ]]]]);
         }
-        if (str_contains($query, 'mutation PublishUnlistedProduct')) {
+        if (str_contains($query, 'mutation UnpublishUnlistedProduct')) {
             $channelInput = $variables['input'] ?? null;
 
-            return Http::response(['data' => ['publishablePublish' => ['userErrors' => []]]]);
+            return Http::response(['data' => ['publishableUnpublish' => ['publishable' => ['id' => 'gid://shopify/Product/501'], 'userErrors' => []]]]);
         }
         if (str_contains($query, 'mutation ProductSetCreate')) {
             $input = $variables['input'] ?? null;
@@ -174,7 +176,7 @@ it('sends an unlisted launch to Shopify with its price inventory seo and image',
                 'product' => [
                     'id' => 'gid://shopify/Product/501',
                     'handle' => 'amethyst-allure',
-                    'status' => 'UNLISTED',
+                    'status' => 'ACTIVE',
                     'metafield' => ['value' => (string) $draft->id],
                     'variants' => ['nodes' => [[
                         'id' => 'gid://shopify/ProductVariant/501',
@@ -205,7 +207,7 @@ it('sends an unlisted launch to Shopify with its price inventory seo and image',
     expect($result['created'])->toBe(1)
         ->and($result['skipped_not_approved'])->toBe(0)
         ->and($result['failed'])->toBe(0)
-        ->and($input['status'])->toBe('UNLISTED')
+        ->and($input['status'])->toBe('ACTIVE')
         ->and($input['tags'])->toBe(['the-extraordinary-few', ...$lookTags])
         ->and($input['descriptionHtml'])->toBe('A purple bracelet.')
         ->and($input['variants'][0]['price'])->toBe('0.00')
@@ -218,7 +220,7 @@ it('sends an unlisted launch to Shopify with its price inventory seo and image',
             ['publicationId' => 'gid://shopify/Publication/2'],
         ])
         ->and($draft->fresh()->handle)->toBe('amethyst-allure')
-        ->and($draft->fresh()->published)->toBe('true');
+        ->and($draft->fresh()->published)->toBe('false');
 })->with(['legacy' => [false], 'Style Edit' => [true]]);
 
 it('still blocks a normal draft that has a zero price and no approvals', function (): void {
@@ -329,18 +331,21 @@ it('updates an unlisted product already in Shopify without changing the handle o
                 'product' => [
                     'id' => 'gid://shopify/Product/505',
                     'handle' => 'the-crystal-edition',
+                    'status' => 'ACTIVE',
                 ],
                 'userErrors' => [],
             ]]]);
         }
-        if (str_contains($query, 'query SalesChannels')) {
-            return Http::response(['data' => ['publications' => [
-                'nodes' => [['id' => 'gid://shopify/Publication/1']],
+        if (str_contains($query, 'query UnlistedProductPublications')) {
+            return Http::response(['data' => ['product' => ['resourcePublicationsV2' => [
+                'nodes' => [['publication' => ['id' => 'gid://shopify/Publication/1']]],
                 'pageInfo' => ['hasNextPage' => false, 'endCursor' => null],
-            ]]]);
+            ]]]]);
         }
-        if (str_contains($query, 'mutation PublishUnlistedProduct')) {
-            return Http::response(['data' => ['publishablePublish' => ['userErrors' => []]]]);
+        if (str_contains($query, 'mutation UnpublishUnlistedProduct')) {
+            expect($input)->toBeNull();
+
+            return Http::response(['data' => ['publishableUnpublish' => ['publishable' => ['id' => 'gid://shopify/Product/505'], 'userErrors' => []]]]);
         }
 
         throw new RuntimeException($query);
@@ -351,7 +356,7 @@ it('updates an unlisted product already in Shopify without changing the handle o
     expect($result['updated'])->toBe(1)
         ->and($result['failed'])->toBe(0)
         ->and($input['id'])->toBe('gid://shopify/Product/505')
-        ->and($input['status'])->toBe('UNLISTED')
+        ->and($input['status'])->toBe('ACTIVE')
         ->and($input)->not->toHaveKey('handle')
         ->and($input['variants'][0])->not->toHaveKey('inventoryQuantities')
         ->and($input['variants'][0]['optionValues'])->toBe([[
@@ -361,5 +366,5 @@ it('updates an unlisted product already in Shopify without changing the handle o
         ->and($input['variants'][0]['id'])->toBe('gid://shopify/ProductVariant/505')
         ->and($input['files'][0]['originalSource'])->toBe('https://cdn.example.com/crystal.jpg')
         ->and($draft->fresh()->handle)->toBe('the-crystal-edition')
-        ->and($draft->fresh()->published)->toBe('true');
+        ->and($draft->fresh()->published)->toBe('false');
 });

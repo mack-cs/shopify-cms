@@ -2321,32 +2321,6 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
             if ($parts !== []) {
                 throw new \RuntimeException(implode(' ', $parts));
             }
-            if ($this->isUnlistedLaunchProduct($product)) {
-                $publicationError = app(NewProductDraftShopifyCreator::class)->publishUnlistedProductToAllChannels($productId);
-                if ($publicationError !== null) {
-                    $warnings[] = [
-                        'product_id' => $product->id,
-                        'warning' => $publicationError,
-                    ];
-                } else {
-                    $product->update(['published' => 'true']);
-                    $shopifyId = trim((string) ($product->shopify_id ?? ''));
-                    $handle = trim((string) ($product->handle ?? ''));
-                    if ($shopifyId !== '' || $handle !== '') {
-                        NewProductDraft::query()
-                            ->where('unlisted_launch', true)
-                            ->where(function ($query) use ($shopifyId, $handle): void {
-                                if ($shopifyId !== '') {
-                                    $query->orWhere('shopify_id', $shopifyId);
-                                }
-                                if ($handle !== '') {
-                                    $query->orWhere('handle', $handle);
-                                }
-                            })
-                            ->update(['published' => 'true']);
-                    }
-                }
-            }
         }
 
         if ($syncImages) {

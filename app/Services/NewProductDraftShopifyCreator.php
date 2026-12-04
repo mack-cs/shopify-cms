@@ -146,7 +146,7 @@ final class NewProductDraftShopifyCreator
                     $warnings[] = [
                         'id' => $draft->id,
                         'title' => $draft->title,
-                        'reason' => 'channels_not_published',
+                        'reason' => 'channel_removal_failed',
                         'details' => $result['publication_error'],
                     ];
                 }
@@ -155,8 +155,8 @@ final class NewProductDraftShopifyCreator
                     'handle' => $result['handle'],
                     'shopify_id' => $result['id'],
                 ];
-                if (($result['published_to_channels'] ?? false) === true) {
-                    $updates['published'] = 'true';
+                if ($unlistedLaunch && ($result['publication_error'] ?? null) === null) {
+                    $updates['published'] = 'false';
                 }
                 $draft->update($updates);
                 $created++;
@@ -231,16 +231,7 @@ final class NewProductDraftShopifyCreator
                     continue;
                 }
 
-                if ($result['publication_error'] !== null) {
-                    $warnings[] = [
-                        'id' => $draft->id,
-                        'title' => $draft->title,
-                        'reason' => 'channels_not_published',
-                        'details' => $result['publication_error'],
-                    ];
-                } else {
-                    $draft->update(['published' => 'true']);
-                }
+                $draft->update(['published' => 'false']);
 
                 if ($result['image_missing']) {
                     $warnings[] = [
@@ -274,7 +265,7 @@ final class NewProductDraftShopifyCreator
     }
 
     /**
-     * @return array{error:?string, reason:?string, publication_error:?string, image_missing:bool}
+     * @return array{error:?string, reason:?string, image_missing:bool}
      */
     private function updateUnlistedProduct(NewProductDraft $draft): array
     {
@@ -284,13 +275,20 @@ final class NewProductDraftShopifyCreator
             return [
                 'error' => 'The Shopify product for this draft could not be found.',
                 'reason' => 'missing_shopify_product',
-                'publication_error' => null,
                 'image_missing' => false,
             ];
         }
 
         $originalHandle = trim((string) ($draft->handle ?? ''));
         $remoteId = trim((string) ($remote['id'] ?? ''));
+        $publicationError = $this->removeSalesChannelPublications($remoteId, $this->styleEditVersionGuard($draft));
+        if ($publicationError !== null) {
+            return [
+                'error' => $publicationError,
+                'reason' => 'channel_removal_failed',
+                'image_missing' => false,
+            ];
+        }
         $tags = TagNormalizer::parseTokens((string) ($draft->tags ?? ''));
 
         $input = $this->unlistedUpdateInput($draft, $remote);
@@ -314,7 +312,14 @@ final class NewProductDraftShopifyCreator
             return [
                 'error' => $error,
                 'reason' => 'shopify_user_error',
-                'publication_error' => null,
+                'image_missing' => false,
+            ];
+        }
+
+        if (data_get($payload, 'product.status') !== 'ACTIVE') {
+            return [
+                'error' => 'Shopify did not confirm Active status.',
+                'reason' => 'status_not_confirmed',
                 'image_missing' => false,
             ];
         }
@@ -324,7 +329,6 @@ final class NewProductDraftShopifyCreator
             return [
                 'error' => "Shopify handle is {$returnedHandle}; the existing handle was not changed.",
                 'reason' => 'handle_changed',
-                'publication_error' => null,
                 'image_missing' => false,
             ];
         }
@@ -338,7 +342,6 @@ final class NewProductDraftShopifyCreator
         return [
             'error' => null,
             'reason' => null,
-            'publication_error' => $this->publishUnlistedProductToAllChannels($productId),
             'image_missing' => $this->unlistedImageFile($draft) === null,
         ];
     }
@@ -352,7 +355,7 @@ final class NewProductDraftShopifyCreator
         $input = $this->productSetInput($draft, false);
         unset($input['handle']);
         $input['id'] = $remote['id'];
-        $input['status'] = 'UNLISTED';
+        $input['status'] = 'ACTIVE';
 
         $variantId = $this->matchingRemoteVariantId($draft, $remote['variants']);
         if ($variantId !== null && isset($input['variants'][0]) && is_array($input['variants'][0])) {
@@ -659,8 +662,10 @@ GQL;
         $price = $this->priceForShopify($draft);
         $input = [
             'title' => $draft->title,
-            'status' => EngravedBeadConfiguration::fromTags($draft->tags)->participating()
-                ? 'DRAFT' : $this->mapStatus($draft->status ?? 'draft'),
+            'status' => $draft->isUnlistedLaunch() ? 'ACTIVE' : (
+                EngravedBeadConfiguration::fromTags($draft->tags)->participating()
+                    ? 'DRAFT' : $this->mapStatus($draft->status ?? 'draft')
+            ),
             'productOptions' => [[
                 'name' => 'Title',
                 'values' => [['name' => 'Default Title']],
@@ -875,7 +880,8 @@ GQL;
         }
 
         $status = strtoupper(trim((string) ($product['status'] ?? '')));
-        if ($status !== $this->mapStatus($draft->status ?? 'draft')) {
+        $expectedStatus = $draft->isUnlistedLaunch() ? 'ACTIVE' : $this->mapStatus($draft->status ?? 'draft');
+        if ($status !== $expectedStatus) {
             return "Shopify status is {$status}; the draft status was not changed.";
         }
 
@@ -977,104 +983,78 @@ GQL;
 
     /**
      * @param  array<string, mixed>  $product
-     * @return array{id:?string, handle:?string, error:?string, media_error:?string, copy_error:?string, failure_reason:?string, publication_error:?string, published_to_channels:bool}
+     * @return array{id:?string, handle:?string, error:?string, media_error:?string, copy_error:?string, failure_reason:?string, publication_error:?string}
      */
     private function finishUnlistedLaunch(NewProductDraft $draft, array $product): array
     {
         $publicationError = null;
-        $publishedToChannels = false;
         $productId = trim((string) ($product['id'] ?? ''));
-        if ($draft->isUnlistedLaunch() && $productId !== '' && $this->unlistedImageFile($draft) !== null) {
-            $publicationError = $this->publishUnlistedProductToAllChannels($productId);
-            $publishedToChannels = $publicationError === null;
+        if ($draft->isUnlistedLaunch() && $productId !== '') {
+            $publicationError = $this->removeSalesChannelPublications($productId, $this->styleEditVersionGuard($draft));
         }
 
         $result = $this->success($product);
         $result['publication_error'] = $publicationError;
-        $result['published_to_channels'] = $publishedToChannels;
 
         return $result;
     }
 
-    public function publishUnlistedProductToAllChannels(string $productId): ?string
+    private function removeSalesChannelPublications(string $productId, ?callable $beforeRequest): ?string
     {
         try {
-            $publicationIds = $this->allPublicationIds();
-        } catch (\Throwable $e) {
-            return $e->getMessage();
-        }
-
-        if ($publicationIds === []) {
-            return 'Shopify did not return any sales channels to publish to.';
-        }
-
-        try {
-            $data = $this->client->graphql($this->publishToChannelsMutation(), [
-                'id' => $productId,
-                'input' => array_map(
-                    fn (string $publicationId): array => ['publicationId' => $publicationId],
-                    $publicationIds
-                ),
-            ]);
-        } catch (\Throwable $e) {
-            return $e->getMessage();
-        }
-
-        return $this->userErrorMessage(
-            (array) data_get($data, 'publishablePublish.userErrors', []),
-            'Shopify did not publish the product to every sales channel.'
-        );
+            $ids = [];
+            $after = null;
+            do {
+                $data = $this->client->graphql(<<<'GQL'
+query UnlistedProductPublications($id: ID!, $after: String) {
+  product(id: $id) {
+    resourcePublicationsV2(first: 100, after: $after, onlyPublished: false) {
+      nodes { publication { id } }
+      pageInfo { hasNextPage endCursor }
     }
-
-    /**
-     * @return array<int, string>
-     */
-    private function allPublicationIds(): array
-    {
-        $ids = [];
-        $after = null;
-
-        do {
-            $data = $this->client->graphql($this->salesChannelsQuery(), ['after' => $after]);
-            foreach ((array) data_get($data, 'publications.nodes', []) as $publication) {
-                if (! is_array($publication)) {
-                    continue;
-                }
-                $id = trim((string) ($publication['id'] ?? ''));
-                if ($id !== '') {
-                    $ids[] = $id;
-                }
-            }
-            $pageInfo = (array) data_get($data, 'publications.pageInfo', []);
-            $after = ($pageInfo['hasNextPage'] ?? false) === true
-                ? (trim((string) ($pageInfo['endCursor'] ?? '')) ?: null)
-                : null;
-        } while ($after !== null);
-
-        return array_values(array_unique($ids));
-    }
-
-    private function salesChannelsQuery(): string
-    {
-        return <<<'GQL'
-query SalesChannels($after: String) {
-  publications(first: 100, after: $after) {
-    nodes { id }
-    pageInfo { hasNextPage endCursor }
   }
 }
-GQL;
-    }
+GQL, ['id' => $productId, 'after' => $after]);
+                $connection = data_get($data, 'product.resourcePublicationsV2');
+                if (! is_array($connection['nodes'] ?? null) || ! is_bool(data_get($connection, 'pageInfo.hasNextPage'))) {
+                    return 'Shopify did not return the product’s sales channel assignments.';
+                }
+                foreach ($connection['nodes'] as $node) {
+                    $id = trim((string) data_get($node, 'publication.id'));
+                    if ($id === '') {
+                        return 'Shopify returned a sales channel assignment without a publication ID.';
+                    }
+                    $ids[$id] = ['publicationId' => $id];
+                }
+                $after = $connection['pageInfo']['hasNextPage'] ? ($connection['pageInfo']['endCursor'] ?? null) : null;
+                if ($connection['pageInfo']['hasNextPage'] && ! $after) {
+                    return 'Shopify did not return the next sales channel page.';
+                }
+            } while ($after !== null);
 
-    private function publishToChannelsMutation(): string
-    {
-        return <<<'GQL'
-mutation PublishUnlistedProduct($id: ID!, $input: [PublicationInput!]!) {
-  publishablePublish(id: $id, input: $input) {
+            foreach (array_chunk(array_values($ids), 100) as $input) {
+                $data = $this->client->graphql(<<<'GQL'
+mutation UnpublishUnlistedProduct($id: ID!, $input: [PublicationInput!]!) {
+  publishableUnpublish(id: $id, input: $input) {
+    publishable { ... on Product { id } }
     userErrors { field message }
   }
 }
-GQL;
+GQL, ['id' => $productId, 'input' => $input], $beforeRequest);
+                $result = $data['publishableUnpublish'] ?? null;
+                $errors = (array) ($result['userErrors'] ?? []);
+                if ($errors !== []) {
+                    return $this->userErrorMessage($errors, 'Shopify could not remove all sales channel assignments.');
+                }
+                if (data_get($result, 'publishable.id') !== $productId) {
+                    return 'Shopify did not confirm removal from sales channels.';
+                }
+            }
+
+            return null;
+        } catch (\Throwable $e) {
+            return $e->getMessage();
+        }
     }
 
     /**
