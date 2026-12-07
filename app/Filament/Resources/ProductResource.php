@@ -1997,6 +1997,10 @@ class ProductResource extends Resource
                 ->label('Missing SEO Info')
                 ->indicator('Missing SEO Info')
                 ->query(fn (Builder $query): Builder => self::applyMissingSeoInformationFilter($query)),
+            Filter::make('seo_push_unconfirmed')
+                ->label('SEO draft not confirmed in Shopify')
+                ->indicator('SEO draft not confirmed in Shopify')
+                ->query(fn (Builder $query): Builder => self::applyUnconfirmedSeoPushFilter($query)),
             Filter::make('seo_updated_at')
                 ->label('SEO Updated Date')
                 ->form([
@@ -3571,6 +3575,20 @@ class ProductResource extends Resource
             })->where(function (Builder $seo): void {
                 $seo->whereNull('seo_description')
                     ->orWhere('seo_description', '');
+            });
+        });
+    }
+
+    public static function applyUnconfirmedSeoPushFilter(Builder $query): Builder
+    {
+        return $query->whereHas('styleProfiles', function (Builder $profiles): void {
+            $profiles->where(function (Builder $draft): void {
+                $draft->whereRaw("TRIM(draft_seo_title) <> ''")
+                    ->orWhereRaw("TRIM(draft_seo_description) <> ''");
+            })->where(function (Builder $confirmation): void {
+                $confirmation->whereNull('seo_synced_at')
+                    ->orWhereNull('seo_shopify_verified_at')
+                    ->orWhereColumn('seo_synced_at', '<>', 'seo_shopify_verified_at');
             });
         });
     }

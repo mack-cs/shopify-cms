@@ -1,6 +1,7 @@
 <?php
 
 use App\Filament\Resources\NewProductDraftResource;
+use App\Filament\Resources\ProductResource;
 use App\Models\Approval;
 use App\Models\Image;
 use App\Models\Import;
@@ -27,6 +28,25 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 
 uses(RefreshDatabase::class);
+
+it('filters for products with a filled SEO draft and no confirmed Shopify push', function (): void {
+    $now = now();
+    $states = [
+        'awaiting-push' => ['draft_seo_title' => 'Draft title'],
+        'old-push-timestamp' => ['draft_seo_description' => 'Draft description', 'seo_synced_at' => $now],
+        'verified' => ['draft_seo_title' => 'Published title', 'seo_synced_at' => $now, 'seo_shopify_verified_at' => $now],
+        'blank' => ['draft_seo_title' => '   '],
+    ];
+    foreach ($states as $handle => $attributes) {
+        $product = createWorkflowTestProduct(['handle' => $handle]);
+        StyleProfile::withoutEvents(fn () => $product->styleProfiles()
+            ->make(['handle' => $handle, 'sku' => $handle, 'seo_sync_status' => 'draft'])
+            ->forceFill($attributes)->save());
+    }
+
+    expect(ProductResource::applyUnconfirmedSeoPushFilter(Product::query())->orderBy('handle')->pluck('handle')->all())
+        ->toBe(['awaiting-push', 'old-push-timestamp']);
+});
 
 it('marks a partially approved SEO draft synced only when Shopify confirms its values', function (bool $confirmed): void {
     $product = createWorkflowTestProduct([
