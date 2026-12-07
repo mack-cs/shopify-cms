@@ -556,6 +556,7 @@ GQL, ['id' => $gid]);
             'tags' => array_values($product['tags'] ?? []),
             'image' => data_get($product, 'featuredImage.url'),
             'sku' => data_get($variant, 'sku'),
+            'skus' => $variants->pluck('sku')->filter(fn ($sku) => is_string($sku) && trim($sku) !== '')->values()->all(),
             'inventory_quantity' => data_get($variant, 'inventoryQuantity'),
             'inventory_tracked' => data_get($variant, 'inventoryItem.tracked'),
             'available_for_sale' => data_get($variant, 'availableForSale'),

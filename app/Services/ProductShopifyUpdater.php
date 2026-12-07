@@ -817,7 +817,9 @@ GQL, ['id' => $productId]);
                     'photographs' => in_array(self::SYNC_SCOPE_IMAGES, $effectiveScopes, true) ? 'not_completed' : 'not_requested',
                     'alt_text' => in_array(self::SYNC_SCOPE_IMAGE_ALT, $effectiveScopes, true) ? 'not_completed' : 'not_requested',
                 ];
-                $warnings = array_merge($warnings, $this->updateProduct($product, $effectiveScopes, $effectiveCoreFields));
+                $warnings = array_merge($warnings, $this->updateProduct(
+                    $product, $effectiveScopes, $effectiveCoreFields, $userId, $syncBatchId,
+                ));
                 if (($this->imageOutcomes[$product->id]['photographs'] ?? null) === 'processing') {
                     continue;
                 }
@@ -825,9 +827,6 @@ GQL, ['id' => $productId]);
                     $product->forceFill(['sync_batch_id' => $syncBatchId, 'last_synced_at' => now()])->saveQuietly();
                 } else {
                     $this->markProductAsSynced($product, $syncBatchId);
-                }
-                if (in_array(self::SYNC_SCOPE_SEO, $effectiveScopes, true)) {
-                    app(StyleProfileSeoTimelineService::class)->markSynced($product, $userId, $syncBatchId);
                 }
                 $updated++;
                 $updatedProductIds[] = $product->id;
@@ -1975,7 +1974,9 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
      * @param  array<int, string>  $coreFields
      * @return array<int, array{product_id:int, warning:string}>
      */
-    private function updateProduct(Product $product, array $scopes, array $coreFields): array
+    private function updateProduct(
+        Product $product, array $scopes, array $coreFields, ?int $userId = null, ?string $syncBatchId = null,
+    ): array
     {
         $warnings = [];
         if ($this->scopeEnabled($scopes, self::SYNC_SCOPE_IMAGE_ALT) && ! $this->scopeEnabled($scopes, self::SYNC_SCOPE_IMAGES)) {
@@ -2093,15 +2094,29 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
         }
 
         if ($syncSeo) {
-            $seoTitle = $this->nullIfEmpty($product->seo_title)
-                ?? ($primaryRow ? $this->nullIfEmpty($primaryRow->get(HeaderStore::SEO_TITLE, '')) : null);
-            $seoDescription = $this->nullIfEmpty($product->seo_description)
-                ?? ($primaryRow ? $this->nullIfEmpty($primaryRow->get(HeaderStore::SEO_DESCRIPTION, '')) : null);
-            if ($seoTitle !== null || $seoDescription !== null) {
-                $input['seo'] = [
-                    'title' => $seoTitle,
-                    'description' => $seoDescription,
-                ];
+            $seoProfiles = $product->styleProfiles()
+                ->whereIn('seo_sync_status', ['approved', 'synced'])
+                ->latest('seo_updated_at')
+                ->latest('id')
+                ->get();
+            $seoProfile = $seoProfiles->first(fn ($profile) =>
+                $this->nullIfEmpty($profile->draft_seo_title) !== null
+                || $this->nullIfEmpty($profile->draft_seo_description) !== null
+            );
+            $seo = $seoProfile ? [
+                'title' => $this->nullIfEmpty($seoProfile->draft_seo_title),
+                'description' => $this->nullIfEmpty($seoProfile->draft_seo_description),
+            ] : [
+                'title' => $this->nullIfEmpty($product->seo_title)
+                    ?? $this->nullIfEmpty($primaryRow?->get(HeaderStore::SEO_TITLE, '')),
+                'description' => $this->nullIfEmpty($product->seo_description)
+                    ?? $this->nullIfEmpty($primaryRow?->get(HeaderStore::SEO_DESCRIPTION, '')),
+            ];
+            $seo = array_filter($seo, fn ($value) => $value !== null);
+            if ($seo !== []) {
+                $input['seo'] = $seo;
+            } elseif ($scopes === [self::SYNC_SCOPE_SEO]) {
+                throw new \RuntimeException('No SEO title or description is available to send to Shopify.');
             }
         }
 
@@ -2131,6 +2146,7 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
 
                 return $this->graphql($this->productUpdateMutation(), [
                     'input' => $mutationInput,
+                    'includeSeo' => isset($mutationInput['seo']),
                 ]);
             };
 
@@ -2192,6 +2208,25 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
                 );
             } else {
                 [$data, $input] = $runMutations($input);
+            }
+
+            if (isset($input['seo'])) {
+                foreach ($input['seo'] as $field => $value) {
+                    if (data_get($data, 'productUpdate.product.id') !== $productId
+                        || data_get($data, "productUpdate.product.seo.{$field}") !== $value) {
+                        throw new \RuntimeException("Shopify did not confirm the requested SEO {$field}.");
+                    }
+                }
+
+                foreach ($seoProfiles as $profile) {
+                    $draftSeo = array_filter([
+                        'title' => $this->nullIfEmpty($profile->draft_seo_title),
+                        'description' => $this->nullIfEmpty($profile->draft_seo_description),
+                    ], fn ($value) => $value !== null);
+                    if ($draftSeo === $input['seo']) {
+                        app(StyleProfileSeoTimelineService::class)->markSynced($profile, $userId, $syncBatchId);
+                    }
+                }
             }
 
             if ($handleChangeRequested) {
@@ -3244,9 +3279,9 @@ GQL;
     private function productUpdateMutation(): string
     {
         return <<<'GQL'
-mutation ProductUpdate($input: ProductInput!) {
+mutation ProductUpdate($input: ProductInput!, $includeSeo: Boolean! = false) {
   productUpdate(input: $input) {
-    product { id handle }
+    product { id handle seo @include(if: $includeSeo) { title description } }
     userErrors { field message }
   }
 }

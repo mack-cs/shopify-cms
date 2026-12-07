@@ -22,12 +22,15 @@ class StyleProfileSeoTimelineService
             'seo_approval_source' => $source,
             'seo_approval_request_id' => $requestId,
             'seo_sync_status' => 'approved',
+            'seo_synced_at' => null,
+            'seo_synced_by' => null,
+            'seo_sync_batch_id' => null,
         ];
 
         $product->styleProfiles()->update($attributes);
     }
 
-    public function markSynced(Product $product, ?int $userId = null, ?string $syncBatchId = null): void
+    public function markSynced(StyleProfile $profile, ?int $userId = null, ?string $syncBatchId = null): void
     {
         $attributes = [
             'seo_sync_status' => 'synced',
@@ -36,6 +39,12 @@ class StyleProfileSeoTimelineService
             'seo_sync_batch_id' => $syncBatchId,
         ];
 
-        $product->styleProfiles()->update($attributes);
+        StyleProfile::query()->whereKey($profile->id)
+            ->where('product_id', $profile->product_id)
+            ->where('seo_sync_status', $profile->seo_sync_status)
+            ->where('seo_approved_at', $profile->getRawOriginal('seo_approved_at'))
+            ->where('draft_seo_title', $profile->draft_seo_title)
+            ->where('draft_seo_description', $profile->draft_seo_description)
+            ->update($attributes);
     }
 }

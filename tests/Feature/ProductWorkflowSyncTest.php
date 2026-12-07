@@ -7,6 +7,7 @@ use App\Models\Import;
 use App\Models\NewProductDraft;
 use App\Models\NewProductDraftApproval;
 use App\Models\Product;
+use App\Models\ProductPartialApprovalRequest;
 use App\Models\RequiredField;
 use App\Models\ShopifyCollection;
 use App\Models\ShopifyMetafield;
@@ -26,6 +27,65 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 
 uses(RefreshDatabase::class);
+
+it('marks a partially approved SEO draft synced only when Shopify confirms its values', function (bool $confirmed): void {
+    $product = createWorkflowTestProduct([
+        'status' => 'active',
+        'seo_title' => 'Old SEO Title',
+        'seo_description' => 'Old SEO description.',
+    ]);
+    $requester = User::factory()->create();
+    $reviewer = User::factory()->create();
+    $request = ProductPartialApprovalRequest::create([
+        'product_id' => $product->id,
+        'approval_version' => $product->approval_version,
+        'requested_by' => $requester->id,
+        'approved_by' => $reviewer->id,
+        'request_batch_id' => 'seo-approval-test',
+        'status' => ProductPartialApprovalRequest::STATUS_APPROVED,
+        'scopes' => ['seo'],
+        'core_fields' => [],
+    ]);
+    $profile = StyleProfile::withoutEvents(fn () => $product->styleProfiles()->create([
+        'handle' => $product->handle,
+        'sku' => 'APPROVED-SEO',
+        'draft_seo_title' => 'Approved SEO Title',
+        'draft_seo_description' => 'Approved SEO description.',
+        'seo_sync_status' => 'approved',
+        'seo_approved_at' => now(),
+        'seo_approval_request_id' => $request->id,
+    ]));
+    $submittedSeo = null;
+    fakeWorkflowShopifyGraphql(function (string $query, array $variables) use ($product, $confirmed, &$submittedSeo): array {
+        if (str_contains($query, 'mutation ProductUpdate')) {
+            $submittedSeo = $variables['input']['seo'];
+
+            return ['productUpdate' => [
+                'product' => [
+                    'id' => $product->shopify_id,
+                    'seo' => [
+                        'title' => $submittedSeo['title'],
+                        'description' => $confirmed ? $submittedSeo['description'] : $product->seo_description,
+                    ],
+                ],
+                'userErrors' => [],
+            ]];
+        }
+
+        return ['product' => ['id' => $product->shopify_id, 'metafields' => ['nodes' => []]]];
+    });
+
+    $result = app(ProductShopifyUpdater::class)->updateApprovedProducts(
+        collect([$product->fresh()]), ['seo'], [], 'seo-sync-test', $reviewer->id,
+    );
+    $profile->refresh();
+
+    expect($submittedSeo)->toBe(['title' => 'Approved SEO Title', 'description' => 'Approved SEO description.'])
+        ->and($result['updated'])->toBe($confirmed ? 1 : 0)
+        ->and($result['failed'])->toBe($confirmed ? 0 : 1)
+        ->and($profile->seo_sync_status)->toBe($confirmed ? 'synced' : 'approved')
+        ->and($profile->seo_sync_batch_id)->toBe($confirmed ? 'seo-sync-test' : null);
+})->with([true, false]);
 
 it('resets product approvals when a style profile seo draft updates product seo fields', function (): void {
     $product = createWorkflowTestProduct([

@@ -32,6 +32,7 @@ use App\Services\Procurement\SupplierOrderReportingReconciliationService;
 use App\Services\Procurement\SupplierReceiptService;
 use App\Services\SearchConsoleCsvImporter;
 use App\Services\SearchConsoleMetricImportService;
+use App\Services\Shopify\CollectionOrderCsv;
 use App\Services\Shopify\StackOrderLineMapper;
 use App\Services\Shopify\StackOrderReservationService;
 use App\Services\Shopify\StackReservationStaleAlertService;
@@ -48,7 +49,36 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification as NotificationFacade;
 use Illuminate\Support\Facades\Schedule;
+use League\Csv\Exception as CsvException;
 use League\Csv\Reader;
+
+Artisan::command('shopify:reorder-collections {csv : Path to the collection order CSV} {--apply : Apply the order to Shopify}', function (CollectionOrderCsv $runner): int {
+    try {
+        $plans = $runner->plan($this->argument('csv'));
+        foreach ($plans as $handle => $plan) {
+            $this->info(sprintf('%s: %d listed, %d unlisted, %d moves in the current order, sort %s → MANUAL',
+                $handle, $plan['listed'], count($plan['desired']) - $plan['listed'], count($plan['moves']), $plan['sort']));
+        }
+
+        if (! $this->option('apply')) {
+            $this->line('Preview complete. Pass --apply to update Shopify.');
+
+            return 0;
+        }
+
+        foreach ($plans as $handle => $plan) {
+            $this->line('Applying '.$handle.'...');
+            $runner->apply($plan);
+            $this->info('Verified '.$handle);
+        }
+
+        return 0;
+    } catch (CsvException | \RuntimeException $error) {
+        $this->error($error->getMessage());
+
+        return 1;
+    }
+})->purpose('Set Shopify collection product order from a CSV');
 
 Artisan::command('alt-text-exports:cleanup', function (): void {
     $count = app(ImageAltTextExportService::class)->cleanupExpired();
