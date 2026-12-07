@@ -41,6 +41,8 @@ final class PriorityAltGateway implements ShopifyGraphqlGateway
 
     public int $creates = 0;
 
+    public ?string $uploadedAlt = null;
+
     public bool $failUpdate = false;
 
     public bool $delayConfirmation = false;
@@ -62,6 +64,7 @@ final class PriorityAltGateway implements ShopifyGraphqlGateway
         }
         if (str_contains($query, 'productCreateMedia')) {
             $this->creates++;
+            $this->uploadedAlt = $variables['media'][0]['alt'] ?? null;
             parse_str((string) parse_url($variables['media'][0]['originalSource'], PHP_URL_QUERY), $queryArgs);
             $hash = $queryArgs['asset'] ?? '';
             $bytes = null;
@@ -81,11 +84,20 @@ final class PriorityAltGateway implements ShopifyGraphqlGateway
             return ['productCreateMedia' => ['media' => [['id' => $id]], 'mediaUserErrors' => []]];
         }
         if (str_contains($query, 'fileUpdate')) {
+            $file = $variables['files'][0];
+            if (isset($file['referencesToRemove'])) {
+                foreach ($file['referencesToRemove'] as $productId) {
+                    $this->nodes[$productId] = array_values(array_filter(
+                        $this->nodes[$productId], fn (array $node): bool => $node['id'] !== $file['id'],
+                    ));
+                }
+
+                return ['fileUpdate' => ['files' => [$file], 'userErrors' => []]];
+            }
             $this->updates++;
             if ($this->failUpdate) {
                 throw new RuntimeException('Accepted update response may have been lost');
             }
-            $file = $variables['files'][0];
             if (! $this->delayConfirmation) {
                 foreach ($this->nodes as &$nodes) {
                     foreach ($nodes as &$node) {
@@ -105,7 +117,7 @@ final class PriorityAltGateway implements ShopifyGraphqlGateway
             throw new RuntimeException('Unexpected mutation');
         }
         $productId = $variables['id'] ?? $variables['productId'] ?? Product::where('handle', $variables['handle'] ?? '')->value('shopify_id');
-        $product = ['id' => $productId, 'options' => [], 'variants' => ['nodes' => []], 'media' => ['nodes' => $this->nodes[$productId] ?? [], 'pageInfo' => ['hasNextPage' => false, 'endCursor' => null]], 'images' => ['nodes' => [], 'pageInfo' => ['hasNextPage' => false, 'endCursor' => null]]];
+        $product = ['id' => $productId, 'options' => [], 'variants' => ['nodes' => [], 'pageInfo' => ['hasNextPage' => false, 'endCursor' => null]], 'media' => ['nodes' => $this->nodes[$productId] ?? [], 'pageInfo' => ['hasNextPage' => false, 'endCursor' => null]], 'images' => ['nodes' => [], 'pageInfo' => ['hasNextPage' => false, 'endCursor' => null]]];
 
         return [str_contains($query, 'productByHandle') ? 'productByHandle' : 'product' => $product];
     }
@@ -206,7 +218,7 @@ it('does not invalidate one approved image when a different image sentence chang
     expect(app(ImageAltTextBackfillService::class)->publishIds([$a->id, $b->id])['published'])->toBe(1);
 });
 
-it('captures every image sentence at full product approval and uses the normal alt scope', function () {
+it('captures every image sentence at full product approval and pushes it with photographs', function () {
     $p = createImageImportProduct('PRIORITY-FULL');
     $a = priorityImage($p, 'Full first', $this->gateway);
     $b = priorityImage($p, 'Full second', $this->gateway, 2);
@@ -214,7 +226,7 @@ it('captures every image sentence at full product approval and uses the normal a
         Approval::create(['product_id' => $p->id, 'user_id' => User::factory()->create()->id, 'approval_version' => $p->approval_version ?? 1]);
     }
     expect(DB::table('image_alt_approvals')->where('context', 'full_product_approval')->count())->toBe(2);
-    $result = app(ProductShopifyUpdater::class)->updateApprovedProducts(collect([$p->fresh()]), ['image_alt']);
+    $result = app(ProductShopifyUpdater::class)->updateApprovedProducts(collect([$p->fresh()]), ['images']);
     expect($result['failed'])->toBe(0)->and($this->gateway->updates)->toBe(2)->and($b->fresh()->alt_text_status)->toBe(Image::ALT_PUBLISHED);
     app(ImageAltTextBackfillService::class)->markPendingReview($b->fresh(), 'New sentence needs review');
     expect(app(ProductPartialApprovalService::class)->approvedAlt($b->fresh()))->toBeNull();
@@ -447,7 +459,7 @@ it('retains historical snapshots when an approved description is edited', functi
         ->and(app(ProductPartialApprovalService::class)->approvedAlt($a->fresh()))->toBeNull();
 });
 
-it('does not send alt text when automatic sync has no verified photograph', function () {
+it('does not use a legacy alt-only approval for an automatic product sync', function () {
     $p = createImageImportProduct('ALT-ONLY-MISSING');
     $image = priorityImage($p, 'Pending sentence', $this->gateway);
     priorityPartial($p, [$image->fresh()]);
@@ -459,17 +471,36 @@ it('does not send alt text when automatic sync has no verified photograph', func
         'sync_state' => Image::SYNC_STATE_LOCAL_NEW,
     ])->save());
 
-    $result = app(ProductShopifyUpdater::class)->updateApprovedProducts(collect([$p->fresh()]), ['image_alt']);
+    $result = app(ProductShopifyUpdater::class)->updateApprovedProducts(collect([$p->fresh()]));
 
-    expect($result['failed'])->toBe(1)
+    expect($result['failed'])->toBe(0)
+        ->and($result['skipped_not_approved'])->toBe(1)
         ->and($result['updated'])->toBe(0)
-        ->and($result['failures'][0]['details'])->toContain('Photograph publication or reconciliation is required')
-        ->and($result['failures'][0]['details'])->toContain('No verifiable attached media')
-        ->and($result['failures'][0]['details'])->not->toContain('no MediaImage id')
         ->and($this->gateway->updates)->toBe(0)
         ->and($this->gateway->creates)->toBe(0)
         ->and($image->fresh()->alt_text)->toBe('Pending sentence')
         ->and($image->fresh()->alt_text_status)->toBe(Image::ALT_PENDING_REVIEW);
+});
+
+it('replaces an unverified attached photograph at the approved position and uploads its alt text', function () {
+    $product = createImageImportProduct('ALT-POSITION-REPLACE');
+    $image = priorityImage($product, 'Approved CMS description', $this->gateway);
+    $oldMedia = $image->shopify_id;
+    $url = $this->gateway->nodes[$product->shopify_id][0]['originalSource']['url'];
+    $this->gateway->bytes['cms-original'] = $this->gateway->bytes[$url];
+    $this->gateway->bytes[$url] = 'different Shopify bytes';
+
+    foreach (range(1, 2) as $ignored) {
+        Approval::create(['product_id' => $product->id, 'user_id' => User::factory()->create()->id, 'approval_version' => $product->approval_version ?? 1]);
+    }
+
+    $result = app(ProductShopifyUpdater::class)->updateApprovedProducts(collect([$product->fresh()]), ['images']);
+
+    expect($result['failures'])->toBe([])
+        ->and($this->gateway->creates)->toBe(1)
+        ->and($this->gateway->uploadedAlt)->toBe('Approved CMS description')
+        ->and(array_column($this->gateway->nodes[$product->shopify_id], 'id'))->toBe([$image->fresh()->shopify_id])
+        ->and($image->fresh()->shopify_id)->not->toBe($oldMedia);
 });
 
 it('reports the photograph authorization blocker instead of a missing media error', function () {

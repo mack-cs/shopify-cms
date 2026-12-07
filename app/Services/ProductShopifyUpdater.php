@@ -654,7 +654,8 @@ GQL, ['id' => $productId]);
                 continue;
             }
 
-            if ($resolvedScopes !== [self::SYNC_SCOPE_IMAGE_ALT] && $product->isApprovedByTwo()
+            if ($resolvedScopes !== [self::SYNC_SCOPE_SEO]
+                && $product->isApprovedByTwo()
                 && ! $this->complementaryProducts->hasRequiredMinimumForProduct($product)) {
                 $skippedBlocked++;
                 logger()->warning('Shopify product sync skipped: missing required complementary products', [
@@ -694,7 +695,7 @@ GQL, ['id' => $productId]);
                     continue;
                 }
 
-                $allowed = $this->partialApprovalService->allowedSelections($product, $resolvedScopes, $resolvedCoreFields);
+                $allowed = $this->partialApprovalService->allowedSelections($product, $scopes === null ? [] : $resolvedScopes, $resolvedCoreFields);
                 if ($scopes === null) {
                     $effectiveScopes = $allowed['scopes'];
                     $effectiveCoreFields = $allowed['core_fields'];
@@ -815,7 +816,7 @@ GQL, ['id' => $productId]);
             try {
                 $this->imageOutcomes[$product->id] = [
                     'photographs' => in_array(self::SYNC_SCOPE_IMAGES, $effectiveScopes, true) ? 'not_completed' : 'not_requested',
-                    'alt_text' => in_array(self::SYNC_SCOPE_IMAGE_ALT, $effectiveScopes, true) ? 'not_completed' : 'not_requested',
+                    'alt_text' => in_array(self::SYNC_SCOPE_IMAGES, $effectiveScopes, true) ? 'not_completed' : 'not_requested',
                 ];
                 $warnings = array_merge($warnings, $this->updateProduct(
                     $product, $effectiveScopes, $effectiveCoreFields, $userId, $syncBatchId,
@@ -823,11 +824,7 @@ GQL, ['id' => $productId]);
                 if (($this->imageOutcomes[$product->id]['photographs'] ?? null) === 'processing') {
                     continue;
                 }
-                if ($effectiveScopes === [self::SYNC_SCOPE_IMAGE_ALT]) {
-                    $product->forceFill(['sync_batch_id' => $syncBatchId, 'last_synced_at' => now()])->saveQuietly();
-                } else {
-                    $this->markProductAsSynced($product, $syncBatchId);
-                }
+                $this->markProductAsSynced($product, $syncBatchId);
                 $updated++;
                 $updatedProductIds[] = $product->id;
             } catch (\Throwable $e) {
@@ -882,7 +879,6 @@ GQL, ['id' => $productId]);
             self::SYNC_SCOPE_PRICE,
             self::SYNC_SCOPE_COMPARE_AT,
             self::SYNC_SCOPE_IMAGES,
-            self::SYNC_SCOPE_IMAGE_ALT,
         ];
     }
 
@@ -898,7 +894,7 @@ GQL, ['id' => $productId]);
             self::SYNC_SCOPE_VARIANTS => 'Variants',
             self::SYNC_SCOPE_PRICE => 'Price',
             self::SYNC_SCOPE_COMPARE_AT => 'Compare-at price',
-            self::SYNC_SCOPE_IMAGES => 'Images',
+            self::SYNC_SCOPE_IMAGES => 'Photographs and alt text',
             self::SYNC_SCOPE_IMAGE_ALT => 'Image Alt Text',
         ];
     }
@@ -1651,6 +1647,11 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
             $details = $this->productDetails($product, null, $productId);
             $result['warnings'] = $this->updateImages($product, $productId, [], $details, $selectedImageIds, $allowRemoteDeletedRestore);
             $result['warnings'] = array_merge($result['warnings'], $this->syncVariantMediaAssignments($product, $productId, [], $selectedImageIds));
+            if ($result['warnings'] === []) {
+                foreach ($this->publishApprovedImageAlt($product, [], selectedImageIds: $selectedImageIds) as $message) {
+                    $result['warnings'][] = ['product_id' => $product->id, 'warning' => $message];
+                }
+            }
             $this->applyImageSyncConfirmation($result);
         } catch (\Throwable $e) {
             $result['failed'] = 1;
@@ -1979,17 +1980,8 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
     ): array
     {
         $warnings = [];
-        if ($this->scopeEnabled($scopes, self::SYNC_SCOPE_IMAGE_ALT) && ! $this->scopeEnabled($scopes, self::SYNC_SCOPE_IMAGES)) {
-            $altMessages = $this->publishApprovedImageAlt($product, false);
-            if ($altMessages !== []) {
-                throw new \RuntimeException('Image Alt Text: '.implode(' ', $altMessages));
-            }
-            if ($scopes === [self::SYNC_SCOPE_IMAGE_ALT]) {
-                return [];
-            }
-        }
-        $syncProduct = $this->scopeEnabled($scopes, self::SYNC_SCOPE_PRODUCT) && ! empty($coreFields);
         $syncSeo = $this->scopeEnabled($scopes, self::SYNC_SCOPE_SEO);
+        $syncProduct = $this->scopeEnabled($scopes, self::SYNC_SCOPE_PRODUCT) && ! empty($coreFields);
         $syncVariants = $this->scopeEnabled($scopes, self::SYNC_SCOPE_VARIANTS);
         $syncPrice = $this->scopeEnabled($scopes, self::SYNC_SCOPE_PRICE);
         $syncCompareAt = $this->scopeEnabled($scopes, self::SYNC_SCOPE_COMPARE_AT);
@@ -2258,6 +2250,10 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
             }
         }
 
+        if ($scopes === [self::SYNC_SCOPE_SEO]) {
+            return $warnings;
+        }
+
         // 2) Fetch latest details
         $detailsHandle = $handleChangeRequested ? $targetHandle : $currentHandle;
         $details = $this->productDetails($product, $detailsHandle, $productId);
@@ -2343,8 +2339,8 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
                 $imageWarnings
             );
             $altMessages = $this->publishApprovedImageAlt(
-                $product->fresh() ?? $product, true, $imageWarnings,
-                onlyAltApprovedWithPhotograph: ! $this->scopeEnabled($scopes, self::SYNC_SCOPE_IMAGE_ALT),
+                $product->fresh() ?? $product, $imageWarnings,
+                onlyAltApprovedWithPhotograph: ! $product->isApprovedByTwo(),
             );
             $parts = [];
             if ($imageWarnings !== []) {
@@ -5427,6 +5423,8 @@ GQL;
                 } elseif ($proven && ShopifyProductMediaReader::ready($node) && $this->photographReplacementIsUnauthorized($image)) {
                     $row['blocked'] = true;
                     $warnings[] = ['product_id' => $product->id, 'warning' => $this->unauthorizedPhotographWarning($image)];
+                } elseif (! $proven && $this->recordApprovedPositionReplacement($image, $row, $node, $details['media']['nodes'])) {
+                    $row['requires_republish'] = true;
                 } else {
                     $row['blocked'] = true;
                 }
@@ -5478,8 +5476,11 @@ GQL;
             try {
                 $data = $this->graphql($this->productCreateMediaMutation(), [
                     'productId' => $productId,
-                    // Alt text is published separately after ready-file verification.
-                    'media' => [['originalSource' => $operation->source_url, 'mediaContentType' => 'IMAGE']],
+                    'media' => [array_filter([
+                        'originalSource' => $operation->source_url,
+                        'mediaContentType' => 'IMAGE',
+                        'alt' => $row['alt'],
+                    ], fn ($value) => $value !== null)],
                 ]);
                 $payload = $data['productCreateMedia'] ?? null;
                 $id = is_array($payload) ? data_get($payload, 'media.0.id') : null;
@@ -5564,6 +5565,31 @@ GQL;
     }
 
     /** @return array<int, array{product_id:int, warning:string}> */
+    private function recordApprovedPositionReplacement(Image $image, array $row, array $node, array $media): bool
+    {
+        $position = $row['position'];
+        $oldId = $node['id'];
+        if ($position === null || $row['sync_url'] === null || ! $image->image_asset_id
+            || ImageOwnership::isInherited($image) || ! ShopifyProductMediaReader::ready($node)
+            || data_get(array_values($media), ($position - 1).'.id') !== $oldId
+            || ! $this->photographReadyToPublish($image)
+            || Image::query()->where('product_id', $image->product_id)->where('id', '!=', $image->id)
+                ->where('shopify_id', $oldId)->exists()) {
+            return false;
+        }
+
+        $snapshot = $image->getRawOriginal();
+        $snapshot['shopify_id'] = $oldId;
+        DB::table('image_revisions')->insert([
+            'image_id' => $image->id,
+            'snapshot' => json_encode($snapshot, JSON_THROW_ON_ERROR),
+            'reason' => 'Approved Shopify position replacement',
+            'created_at' => now(),
+        ]);
+
+        return true;
+    }
+
     private function retireReplacedPosition(Product $product, Image $image, string $replacementId): array
     {
         $warnings = [];
@@ -5583,7 +5609,12 @@ GQL;
         $supersededUploads = DB::table('image_upload_operations')->where('image_id', $image->id)
             ->where('product_gid', $product->shopify_id)->where('status', 'superseded')
             ->where('image_asset_id', '!=', $image->image_asset_id)->pluck('media_id');
-        foreach ($oldMediaIds->merge($supersededUploads)->filter()->unique() as $oldId) {
+        $positionReplacements = DB::table('image_revisions')->where('image_id', $image->id)
+            ->where('reason', 'Approved Shopify position replacement')->pluck('snapshot')
+            ->map(fn (string $snapshot): array => json_decode($snapshot, true, flags: JSON_THROW_ON_ERROR))
+            ->filter(fn (array $snapshot): bool => (int) ($snapshot['product_id'] ?? 0) === (int) $product->id)
+            ->pluck('shopify_id');
+        foreach ($oldMediaIds->merge($supersededUploads)->merge($positionReplacements)->filter()->unique() as $oldId) {
             if ($oldId === $replacementId) {
                 continue;
             }
@@ -6865,9 +6896,13 @@ GQL;
      * @param  array<int, array{product_id:int, warning:string}>  $photographWarnings
      * @return array<int, string>
      */
-    private function publishApprovedImageAlt(Product $product, bool $afterPhotographs, array $photographWarnings = [], bool $onlyAltApprovedWithPhotograph = false): array
+    private function publishApprovedImageAlt(
+        Product $product, array $photographWarnings, bool $onlyAltApprovedWithPhotograph = false, ?array $selectedImageIds = null,
+    ): array
     {
-        $images = $product->allImages()->active()->with('imageAsset')->get();
+        $images = $product->allImages()->active()->with('imageAsset')
+            ->when($selectedImageIds !== null, fn ($query) => $query->whereKey($selectedImageIds))
+            ->get();
         if ($onlyAltApprovedWithPhotograph) {
             $approvals = app(ProductPartialApprovalService::class);
             $images = $images->filter(fn (Image $image): bool => $approvals->altApprovedWithPhotograph($image) !== null);
@@ -6876,49 +6911,21 @@ GQL;
             }
         }
         $backfill = app(ImageAltTextBackfillService::class);
-        $resolver = app(ShopifyMediaImageResolver::class);
         $eligible = [];
         $deferred = [];
         foreach ($images as $image) {
             $fresh = $image->fresh(['product', 'imageAsset']) ?? $image;
             $approved = $backfill->approvedUploadAlt($fresh);
             $record = $this->photographPublication[(int) $product->id][(int) $fresh->id] ?? null;
-            if ($afterPhotographs) {
-                if ($approved !== null && ! (bool) ($record['attached'] ?? false)) {
-                    $deferred[] = [
-                        'image_id' => (int) $fresh->id,
-                        'reason' => $record['blocker'] ?? $this->classifyPhotographBlocker($fresh, $this->photographWarningForImage($photographWarnings, (int) $fresh->id)),
-                    ];
-
-                    continue;
-                }
-                $eligible[] = (int) $fresh->id;
-
-                continue;
-            }
-            if ($approved === null) {
-                $eligible[] = (int) $fresh->id;
-
-                continue;
-            }
-            if ($fresh->shopify_media_create_uncertain) {
+            if ($approved !== null && ! (bool) ($record['attached'] ?? false)) {
                 $deferred[] = [
                     'image_id' => (int) $fresh->id,
-                    'reason' => $this->classifyPhotographBlocker($fresh, 'Image '.$fresh->id.' requires manual reconciliation of a legacy uncertain upload.'),
+                    'reason' => $record['blocker'] ?? $this->classifyPhotographBlocker($fresh, $this->photographWarningForImage($photographWarnings, (int) $fresh->id)),
                 ];
 
                 continue;
             }
-            $decision = $resolver->diagnose($fresh);
-            if (in_array($decision['classification'], ['verified_current_media', 'recoverable_historical'], true)) {
-                $eligible[] = (int) $fresh->id;
-
-                continue;
-            }
-            $deferred[] = [
-                'image_id' => (int) $fresh->id,
-                'reason' => $this->classifyPhotographBlocker($fresh, null, $decision),
-            ];
+            $eligible[] = (int) $fresh->id;
         }
         $published = $backfill->publishIds($eligible);
         $failures = $published['shopify_failed'];

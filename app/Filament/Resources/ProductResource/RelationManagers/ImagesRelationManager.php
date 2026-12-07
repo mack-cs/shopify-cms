@@ -131,7 +131,7 @@ class ImagesRelationManager extends RelationManager
                     ->default(fn (): int => $this->nextImagePosition()),
                 Forms\Components\TextInput::make('alt_text')
                     ->label('Alt Text')
-                    ->helperText('A changed alt text is saved in the CMS. It is published only after this product is approved through partial approval and then pushed.')
+                    ->helperText('Alt text is saved in the CMS and published with its photograph after approval.')
                     ->columnSpanFull(),
             ])->columns(2),
         ]);

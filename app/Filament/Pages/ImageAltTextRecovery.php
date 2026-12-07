@@ -4,17 +4,14 @@ namespace App\Filament\Pages;
 
 use App\Enums\RolesEnum;
 use App\Jobs\ProductImageBackupImagesJob;
-use App\Jobs\PublishApprovedImageAltTextJob;
 use App\Jobs\SelectedProductImageShopifySyncJob;
 use App\Models\Image;
-use App\Services\ImageAltApprovalEvidence;
 use App\Services\ImageAltRecovery;
 use App\Services\ImageAltTextBackfillService;
 use App\Services\ImageOwnership;
 use App\Services\ImageUploadOperations;
 use App\Services\ShopifyMediaImageResolver;
 use App\Services\VariantImageSynchronizer;
-use Filament\Forms\Components\Hidden;
 use Filament\Forms\Components\Select;
 use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
@@ -92,12 +89,6 @@ final class ImageAltTextRecovery extends Page implements HasTable
                 ->action(fn (Image $record, array $data) => $this->perform(fn () => app(ImageAltRecovery::class)->classify($record, $data['ownership'], isset($data['source']) ? (int) $data['source'] : null, Auth::id(), $data['reason']))),
             Tables\Actions\Action::make('description')->label('Edit alt')->form([Textarea::make('alt')->required()->maxLength(255)->default(fn (Image $record) => $record->alt_text)])
                 ->action(fn (Image $record, array $data) => $this->perform(fn () => app(ImageAltTextBackfillService::class)->markPendingReview($record, $data['alt']))),
-            Tables\Actions\Action::make('approve')->label('Approve sentence')->requiresConfirmation()
-                ->modalDescription('Approve this exact sentence for this backup photograph. This does not publish or replace media.')
-                ->form([Textarea::make('review_sentence')->label('Sentence being approved')->default(fn (Image $record) => $record->alt_text)->readOnly()->required(), Hidden::make('review_asset_id')->default(fn (Image $record) => $record->image_asset_id)->required(), Textarea::make('reason')->required()->minLength(20)])
-                ->action(fn (Image $record, array $data) => $this->perform(fn () => app(ImageAltApprovalEvidence::class)->approve($record, Auth::id(), $data['reason'], $data['review_sentence'], (int) $data['review_asset_id']))),
-            Tables\Actions\Action::make('publish')->label('Publish / retry alt')->requiresConfirmation()
-                ->action(fn (Image $record) => $this->perform(fn () => PublishApprovedImageAltTextJob::dispatch([$record->id], Auth::id()))),
             Tables\Actions\Action::make('adopt_upload')->label('Review uploaded file')
                 ->visible(fn (Image $record) => app(ImageUploadOperations::class)->active($record) !== null)
                 ->modalDescription('Choose the exact independent file after reviewing Shopify upload history. Matching bytes alone do not prove which uncertain request created a file. This action sends no Shopify mutation.')
@@ -138,11 +129,6 @@ final class ImageAltTextRecovery extends Page implements HasTable
                         throw new \RuntimeException(Artisan::output());
                     }
                 })),
-        ])->bulkActions([
-            Tables\Actions\BulkAction::make('publish')->label('Publish approved alt')->requiresConfirmation()
-                ->action(function ($records): void {
-                    $this->perform(fn () => PublishApprovedImageAltTextJob::dispatch($records->pluck('id')->all(), Auth::id()));
-                }),
         ])->selectCurrentPageOnly();
     }
 }

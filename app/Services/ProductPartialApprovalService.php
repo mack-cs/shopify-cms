@@ -524,6 +524,8 @@ class ProductPartialApprovalService
             ->where('product_id', $product->id)
             ->where('approval_version', $product->approval_version)
             ->where('status', ProductPartialApprovalRequest::STATUS_APPROVED)
+            ->latest('approved_at')
+            ->latest('id')
             ->get();
 
         $allowedScopes = [];
@@ -535,29 +537,21 @@ class ProductPartialApprovalService
         )));
 
         foreach ($approved as $request) {
-            foreach (($request->scopes ?? []) as $scope) {
-                if ($scope === ProductShopifyUpdater::SYNC_SCOPE_IMAGE_ALT) {
-                    if ($this->imageAltSnapshotIsCurrent($request)) {
-                        $allowedScopes[$scope] = $scope;
-                    }
-
-                    continue;
-                }
-                if (is_string($scope) && in_array($scope, ProductShopifyUpdater::availableSyncScopes(), true)) {
-                    $allowedScopes[$scope] = $scope;
-                }
+            $scopes = array_intersect($request->scopes ?? [], ProductShopifyUpdater::availableSyncScopes());
+            if ($requestedScopes !== []) {
+                $scopes = array_intersect($scopes, $requestedScopes);
             }
+            if ($scopes === []) {
+                continue;
+            }
+            $allowedScopes = array_combine($scopes, $scopes);
 
             foreach (($request->core_fields ?? []) as $field) {
                 if (is_string($field) && in_array($field, $allowedFieldUniverse, true)) {
                     $allowedCoreFields[$field] = $field;
                 }
             }
-        }
-
-        // Alt approval follows its image snapshot, independently of unrelated product versions.
-        if ($product->allImages()->active()->get()->contains(fn (Image $image): bool => $this->approvedAlt($image) !== null)) {
-            $allowedScopes[ProductShopifyUpdater::SYNC_SCOPE_IMAGE_ALT] = ProductShopifyUpdater::SYNC_SCOPE_IMAGE_ALT;
+            break;
         }
 
         $allowedCoreFields = array_filter(
@@ -1116,6 +1110,15 @@ class ProductPartialApprovalService
                     return $sentence;
                 }
             }
+
+            // Older combined requests recorded their alt review in the separate images snapshot.
+            if ($this->includesImageAlt($request)) {
+                foreach ($this->snapshotImages($request) as $row) {
+                    if ($evidence->snapshotMatches($image, $row, $request)) {
+                        return $sentence;
+                    }
+                }
+            }
         }
 
         return null;
@@ -1234,7 +1237,7 @@ class ProductPartialApprovalService
                     'image_asset_id' => (int) $image->image_asset_id,
                     'asset_sha256' => (string) ($image->imageAsset?->sha256 ?? ''),
                     'photograph_version' => max(1, (int) ($image->photograph_version ?? 1)),
-                    'proposed_alt' => $image->needsShopifyRepublish() ? trim((string) $image->alt_text) : '',
+                    'proposed_alt' => trim((string) $image->alt_text),
                     'alt_text_version' => max(1, (int) ($image->alt_text_version ?? 1)),
                     'position' => $image->position,
                     'src' => $image->backupPublicUrl() ?? $image->src,

@@ -9,6 +9,15 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 
 uses(RefreshDatabase::class);
 
+it('offers one approval scope for photographs and alt text', function (): void {
+    $service = app(ProductPartialApprovalService::class);
+
+    expect($service->normalizeSelections(['images', 'image_alt'], [])['scopes'])
+        ->toBe(['images'])
+        ->and($service->requestFieldLabels(['images'], []))
+        ->toBe(['Photographs and alt text']);
+});
+
 it('includes price as its own partial approval choice', function (): void {
     $service = app(ProductPartialApprovalService::class);
 

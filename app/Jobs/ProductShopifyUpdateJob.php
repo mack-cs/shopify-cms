@@ -5,6 +5,7 @@ namespace App\Jobs;
 use App\Models\Product;
 use App\Services\AdminNotification;
 use App\Services\ProductImageBackupService;
+use App\Services\ProductPartialApprovalService;
 use App\Services\ProductShopifyUpdater;
 use Filament\Notifications\Notification;
 use Illuminate\Bus\Queueable;
@@ -48,7 +49,19 @@ class ProductShopifyUpdateJob implements ShouldQueue
         $syncBatchId = $this->syncBatchId ?: (string) Str::uuid();
         $backupResult = null;
         if ($attempt === 0 && $this->shouldPrepareImageBackups()) {
-            $backupResult = $backupService->backupProducts($products);
+            $approvals = app(ProductPartialApprovalService::class);
+            $photographProducts = $products->filter(function (Product $product) use ($approvals): bool {
+                if ($product->isApprovedByTwo()) {
+                    return true;
+                }
+
+                $allowed = $approvals->allowedSelections($product, $this->scopes ?? []);
+
+                return in_array(ProductShopifyUpdater::SYNC_SCOPE_IMAGES, $allowed['scopes'], true);
+            });
+            if ($photographProducts->isNotEmpty()) {
+                $backupResult = $backupService->backupProducts($photographProducts);
+            }
         }
 
         $result = $updater->updateApprovedProducts($products, $this->scopes, $this->coreFields, $syncBatchId, $this->userId);
@@ -71,7 +84,7 @@ class ProductShopifyUpdateJob implements ShouldQueue
             $scopeLabels = ProductShopifyUpdater::syncScopeLabels();
             $coreFieldLabels = ProductShopifyUpdater::coreFieldLabels();
             if ($this->scopes === null) {
-                $parts[] = 'Scopes: Automatic by approval state. Fully approved products run full sync; partially approved active products sync only their approved fields.';
+                $parts[] = 'Fully approved products run a full sync. Partially approved products use their latest applicable approval.';
             } else {
                 $scopeSummary = collect($this->scopes)
                     ->map(fn (string $scope): string => $scopeLabels[$scope] ?? $scope)

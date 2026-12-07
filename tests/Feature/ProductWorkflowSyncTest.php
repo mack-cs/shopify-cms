@@ -36,6 +36,17 @@ it('marks a partially approved SEO draft synced only when Shopify confirms its v
     ]);
     $requester = User::factory()->create();
     $reviewer = User::factory()->create();
+    ProductPartialApprovalRequest::create([
+        'product_id' => $product->id,
+        'approval_version' => $product->approval_version,
+        'requested_by' => $requester->id,
+        'approved_by' => $reviewer->id,
+        'request_batch_id' => 'older-title-approval',
+        'status' => ProductPartialApprovalRequest::STATUS_APPROVED,
+        'scopes' => ['product'],
+        'core_fields' => ['title'],
+        'approved_at' => now()->subMinute(),
+    ]);
     $request = ProductPartialApprovalRequest::create([
         'product_id' => $product->id,
         'approval_version' => $product->approval_version,
@@ -45,6 +56,7 @@ it('marks a partially approved SEO draft synced only when Shopify confirms its v
         'status' => ProductPartialApprovalRequest::STATUS_APPROVED,
         'scopes' => ['seo'],
         'core_fields' => [],
+        'approved_at' => now(),
     ]);
     $profile = StyleProfile::withoutEvents(fn () => $product->styleProfiles()->create([
         'handle' => $product->handle,
@@ -58,6 +70,7 @@ it('marks a partially approved SEO draft synced only when Shopify confirms its v
     $submittedSeo = null;
     fakeWorkflowShopifyGraphql(function (string $query, array $variables) use ($product, $confirmed, &$submittedSeo): array {
         if (str_contains($query, 'mutation ProductUpdate')) {
+            expect(array_keys($variables['input']))->toBe(['id', 'seo']);
             $submittedSeo = $variables['input']['seo'];
 
             return ['productUpdate' => [
@@ -72,11 +85,11 @@ it('marks a partially approved SEO draft synced only when Shopify confirms its v
             ]];
         }
 
-        return ['product' => ['id' => $product->shopify_id, 'metafields' => ['nodes' => []]]];
+        throw new RuntimeException('An SEO-only sync attempted another Shopify operation.');
     });
 
     $result = app(ProductShopifyUpdater::class)->updateApprovedProducts(
-        collect([$product->fresh()]), ['seo'], [], 'seo-sync-test', $reviewer->id,
+        collect([$product->fresh()]), null, null, 'seo-sync-test', $reviewer->id,
     );
     $profile->refresh();
 

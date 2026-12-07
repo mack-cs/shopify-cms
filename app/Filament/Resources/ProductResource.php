@@ -2243,16 +2243,30 @@ class ProductResource extends Resource
                     ->requiresConfirmation()
                     ->modalWidth('4xl')
                     ->form([
+                        Select::make('sync_scope')
+                            ->label('Fields to sync')
+                            ->options([
+                                'automatic' => 'All approved fields',
+                                ProductShopifyUpdater::SYNC_SCOPE_SEO => 'SEO title and description only',
+                            ])
+                            ->default('automatic')
+                            ->required()
+                            ->live(),
                         Placeholder::make('sync_preview')
                             ->label('Sync preview')
-                            ->content(new HtmlString(self::bulkSyncPreviewHtml())),
+                            ->content(fn (Get $get): string | HtmlString => $get('sync_scope') === ProductShopifyUpdater::SYNC_SCOPE_SEO
+                                ? 'Only the approved SEO title and description will be sent.'
+                                : new HtmlString(self::bulkSyncPreviewHtml())),
                     ])
-                    ->action(function (Collection $records): void {
+                    ->action(function (Collection $records, array $data): void {
                         $ids = $records->pluck('id')->all();
                         $selectedCount = count($ids);
-                        \App\Jobs\ProductShopifyUpdateJob::dispatch($ids, Auth::id());
+                        $seoOnly = $data['sync_scope'] === ProductShopifyUpdater::SYNC_SCOPE_SEO;
+                        \App\Jobs\ProductShopifyUpdateJob::dispatch(
+                            $ids, Auth::id(), $seoOnly ? [ProductShopifyUpdater::SYNC_SCOPE_SEO] : null,
+                        );
 
-                        $preview = self::selectedSyncPreviewSummary($records);
+                        $preview = $seoOnly ? 'Scope is SEO title and description only.' : self::selectedSyncPreviewSummary($records);
                         self::sendNotification(Notification::make()
                             ->title('Shopify sync queued')
                             ->body(trim("Queued {$selectedCount} selected product(s). {$preview}"))
@@ -3023,12 +3037,12 @@ class ProductResource extends Resource
         return [
             CheckboxList::make('scopes')
                 ->label('Fields to request approval for')
-                ->options(ProductShopifyUpdater::syncScopeLabels())
+                ->options(array_intersect_key(ProductShopifyUpdater::syncScopeLabels(), array_flip(ProductShopifyUpdater::availableSyncScopes())))
                 ->default([ProductShopifyUpdater::SYNC_SCOPE_SEO])
                 ->required()
                 ->live()
                 ->columns(2)
-                ->helperText('Partial approval requests can be sent for active, draft, and unlisted products. Other statuses still need the existing full approval workflow. Image Alt Text is its own column: selecting it shows every linked image and the proposed alt text, and approving it does not approve any other column. Price, compare-at price, SKU, barcode, options, weight, and cost are each approved on their own. This request never updates inventory or Shopify.'),
+                ->helperText('Select only the fields to approve. Photographs and their alt text are reviewed together. Approval saves the selection for a later Shopify push.'),
             CheckboxList::make('core_fields')
                 ->label('Product core fields')
                 ->options(ProductShopifyUpdater::productCoreFieldLabels())
@@ -3222,11 +3236,7 @@ class ProductResource extends Resource
             return [];
         }
 
-        $allowed = $service->allowedSelections(
-            $record,
-            ProductShopifyUpdater::availableSyncScopes(),
-            ProductShopifyUpdater::defaultCoreFields(),
-        );
+        $allowed = $service->allowedSelections($record);
 
         $scopes = is_array($allowed['scopes'] ?? null) ? $allowed['scopes'] : [];
         $coreFields = is_array($allowed['core_fields'] ?? null) ? $allowed['core_fields'] : [];
@@ -3352,7 +3362,7 @@ class ProductResource extends Resource
 
         return '<div style="display:flex;flex-direction:column;gap:8px;">'
             . '<div><strong>Fully approved products:</strong> ' . $fullText . '</div>'
-            . '<div><strong>Partially approved active products:</strong> only the fields currently approved for each product will sync.</div>'
+            . '<div><strong>Partially approved active products:</strong> only fields from the latest applicable approval will sync.</div>'
             . '<div style="color:#6b7280;">Use the selectable <strong>Sync Preview</strong> and <strong>Partial Approval Fields</strong> columns to inspect products before running sync.</div>'
             . '</div>';
     }
