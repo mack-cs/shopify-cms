@@ -123,7 +123,13 @@ class StyleProfileRelationManager extends RelationManager
             Tables\Columns\TextColumn::make('draft_seo_description')->label('SEO Desc')->limit(80)->wrap(),
             Tables\Columns\TextColumn::make('seo_updated_at')->dateTime()->label('Draft Updated')->toggleable(),
             Tables\Columns\TextColumn::make('seo_approved_at')->dateTime()->label('Approved')->toggleable(),
-            Tables\Columns\TextColumn::make('seo_synced_at')->dateTime()->label('Synced')->toggleable(),
+            Tables\Columns\TextColumn::make('seo_synced_at')
+                ->dateTime()->label('Synced')->toggleable()
+                ->color(fn (StyleProfile $record): ?string => $record->hasUnverifiedSeoPush() ? 'danger' : null)
+                ->icon(fn (StyleProfile $record): ?string => $record->hasUnverifiedSeoPush() ? 'heroicon-m-exclamation-triangle' : null)
+                ->description(fn (StyleProfile $record): ?string => $record->hasUnverifiedSeoPush()
+                    ? 'Marked as pushed · Shopify unverified'
+                    : null),
             Tables\Columns\TextColumn::make('applied_at')->dateTime()->label('Applied To Product')->toggleable(),
         ])->filters([
             Filter::make('seo_updated_at')

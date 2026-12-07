@@ -84,8 +84,16 @@ it('marks a partially approved SEO draft synced only when Shopify confirms its v
         ->and($result['updated'])->toBe($confirmed ? 1 : 0)
         ->and($result['failed'])->toBe($confirmed ? 0 : 1)
         ->and($profile->seo_sync_status)->toBe($confirmed ? 'synced' : 'approved')
-        ->and($profile->seo_sync_batch_id)->toBe($confirmed ? 'seo-sync-test' : null);
+        ->and($profile->seo_sync_batch_id)->toBe($confirmed ? 'seo-sync-test' : null)
+        ->and($profile->seo_shopify_verified_at?->toDateTimeString())->toBe($profile->seo_synced_at?->toDateTimeString())
+        ->and($profile->hasUnverifiedSeoPush())->toBeFalse();
 })->with([true, false]);
+
+it('flags an existing SEO push timestamp without Shopify verification', function (): void {
+    $profile = new StyleProfile(['seo_synced_at' => now()]);
+
+    expect($profile->hasUnverifiedSeoPush())->toBeTrue();
+});
 
 it('resets product approvals when a style profile seo draft updates product seo fields', function (): void {
     $product = createWorkflowTestProduct([

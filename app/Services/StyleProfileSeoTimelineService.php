@@ -23,6 +23,7 @@ class StyleProfileSeoTimelineService
             'seo_approval_request_id' => $requestId,
             'seo_sync_status' => 'approved',
             'seo_synced_at' => null,
+            'seo_shopify_verified_at' => null,
             'seo_synced_by' => null,
             'seo_sync_batch_id' => null,
         ];
@@ -32,9 +33,11 @@ class StyleProfileSeoTimelineService
 
     public function markSynced(StyleProfile $profile, ?int $userId = null, ?string $syncBatchId = null): void
     {
+        $confirmedAt = now();
         $attributes = [
             'seo_sync_status' => 'synced',
-            'seo_synced_at' => now(),
+            'seo_synced_at' => $confirmedAt,
+            'seo_shopify_verified_at' => $confirmedAt,
             'seo_synced_by' => $userId,
             'seo_sync_batch_id' => $syncBatchId,
         ];

@@ -31,11 +31,19 @@ class StyleProfile extends Model
         'seo_updated_at' => 'datetime',
         'seo_approved_at' => 'datetime',
         'seo_synced_at' => 'datetime',
+        'seo_shopify_verified_at' => 'datetime',
     ];
 
     public function product(): BelongsTo
     {
         return $this->belongsTo(Product::class);
+    }
+
+    public function hasUnverifiedSeoPush(): bool
+    {
+        return $this->seo_synced_at !== null
+            && ($this->seo_shopify_verified_at === null
+                || ! $this->seo_synced_at->equalTo($this->seo_shopify_verified_at));
     }
 
     public function seoUpdatedBy(): BelongsTo
@@ -78,6 +86,7 @@ class StyleProfile extends Model
                 $profile->seo_approval_source = null;
                 $profile->seo_approval_request_id = null;
                 $profile->seo_synced_at = null;
+                $profile->seo_shopify_verified_at = null;
                 $profile->seo_synced_by = null;
                 $profile->seo_sync_batch_id = null;
 
