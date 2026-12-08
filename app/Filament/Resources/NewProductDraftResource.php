@@ -1300,6 +1300,9 @@ class NewProductDraftResource extends Resource
                     ])->columnSpan(2),
                     Section::make('Images')
                         ->schema([
+                    Placeholder::make('lifestyle_image_position_display')
+                        ->label('Lifestyle Image Position (LIP)')
+                        ->content(fn (?NewProductDraft $record): string => (string) ($record?->lifestyle_image_position ?? 'Not set')),
                     Placeholder::make('image_preview')
                         ->label('Preview')
                         ->content(function (Get $get, ?NewProductDraft $record): HtmlString {
@@ -3980,6 +3983,11 @@ class NewProductDraftResource extends Resource
                     ->state(fn (NewProductDraft $record): ?string => self::resolvedSkuForDraft($record))
                     ->sortable()
                     ->toggleable(isToggledHiddenByDefault: true),
+                TextColumn::make('lifestyle_image_position')
+                    ->label('LIP')
+                    ->placeholder('Not set')
+                    ->sortable()
+                    ->toggleable(),
                 TextColumn::make('status')
                     ->badge()
                     ->sortable()

@@ -116,6 +116,7 @@ final class NewProductDraftRoundtripCsvService
     {
         return match ($key) {
             'sku' => trim((string) ($draft->sku ?? '')),
+            'lifestyle_image_position' => (string) ($draft->lifestyle_image_position ?? ''),
             'title' => trim((string) ($draft->title ?? '')),
             'vendor' => trim((string) ($draft->vendor ?? '')),
             'type' => trim((string) ($draft->type ?? '')),
@@ -179,6 +180,7 @@ final class NewProductDraftRoundtripCsvService
             'tags' => ['label' => 'Tags'],
             ...(StyleEditSelection::enabled() ? ['style_edit' => ['label' => StyleEditSelection::HEADER]] : []),
             'sku' => ['label' => 'SKU'],
+            'lifestyle_image_position' => ['label' => 'LIP'],
             'variant_price' => ['label' => 'Price'],
             'variant_compare_at_price' => ['label' => 'Compare-at Price'],
             'variant_inventory_qty' => ['label' => 'Inventory'],

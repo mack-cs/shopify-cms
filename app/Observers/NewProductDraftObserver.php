@@ -17,6 +17,7 @@ class NewProductDraftObserver
         'approval_version',
         'handle',
         'shopify_id',
+        'lifestyle_image_position',
     ];
 
     public function updating(NewProductDraft $draft): void

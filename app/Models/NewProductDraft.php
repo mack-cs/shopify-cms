@@ -31,6 +31,8 @@ class NewProductDraft extends Model
 
     public const ORIGIN_DRAFT_TOOL = 'draft_tool';
 
+    public const LIFESTYLE_IMAGE_POSITION_RULES = ['nullable', 'numeric', 'regex:/\A[0-9]+\z/', 'min:1', 'max:4294967295'];
+
     public const ORIGIN_SHOPIFY_SEED = 'shopify_seed';
 
     public const ORIGIN_PRODUCT_MIRROR = 'product_mirror';
@@ -85,6 +87,7 @@ class NewProductDraft extends Model
         'shopify_id',
         'sku',
         'title',
+        'lifestyle_image_position',
         'body_html',
         'vendor',
         'product_category',
@@ -138,6 +141,7 @@ class NewProductDraft extends Model
     ];
 
     protected $casts = [
+        'lifestyle_image_position' => 'integer',
         'payload' => 'array',
         'shopify_sync_warnings' => 'array',
         'shopify_missing_detected_at' => 'datetime',

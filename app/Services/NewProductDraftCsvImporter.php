@@ -9,7 +9,9 @@ use App\Models\StyleProfile;
 use App\Models\Variant;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use League\Csv\Reader;
 
 final class NewProductDraftCsvImporter
@@ -49,10 +51,14 @@ final class NewProductDraftCsvImporter
         $csv = Reader::createFromPath($absolutePath);
         $csv->setHeaderOffset(0);
         $headers = array_map($this->normalizeHeader(...), $csv->getHeader());
+        if (count(array_keys($headers, 'lip', true)) > 1) {
+            throw ValidationException::withMessages(['file' => 'The CSV contains more than one LIP column.']);
+        }
+
         $uvpOnly = ! $unlistedLaunch
             && in_array('sku', $headers, true)
             && array_intersect(['uvp', 'uvp short paragraph'], $headers) !== []
-            && array_diff($headers, ['sku', 'handle', 'uvp', 'uvp short paragraph', 'product', 'live link']) === [];
+            && array_diff($headers, ['sku', 'handle', 'uvp', 'uvp short paragraph', 'product', 'live link', 'lip']) === [];
 
         $draftMap = [
             'draft id' => 'draft_id',
@@ -62,6 +68,7 @@ final class NewProductDraftCsvImporter
             'shopify id' => 'shopify_id',
             'product shopify id' => 'shopify_id',
             'sku' => 'sku',
+            'lip' => 'lifestyle_image_position',
             'title' => 'title',
             'name' => 'title',
             'product name' => 'title',
@@ -233,13 +240,14 @@ final class NewProductDraftCsvImporter
             $unlistedLaunch,
             $uvpOnly
         ): void {
-            foreach ($records as $row) {
+            foreach ($records as $rowOffset => $row) {
                 $total++;
 
                 $data = [];
                 $seoDraftData = [];
                 $payload = [];
                 $styleEditInputs = [];
+                $styleEditHeader = null;
                 $owner = null;
 
                 foreach ($row as $header => $value) {
@@ -247,6 +255,7 @@ final class NewProductDraftCsvImporter
                     $value = trim((string) $value);
                     $field = $draftMap[$normalized] ?? null;
                     if (StyleEditSelection::enabled() && (in_array($normalized, ['shop the style edit', 'shop the style'], true) || $field === 'shop_your_vibe_tags')) {
+                        $styleEditHeader ??= trim((string) $header);
                         if ($value !== '') {
                             $styleEditInputs[] = $value;
                         }
@@ -266,6 +275,16 @@ final class NewProductDraftCsvImporter
                         if ($field === 'material_cost' && $value !== '') {
                             $value = $this->normalizeNumeric($value);
                         }
+                        if ($field === 'lifestyle_image_position') {
+                            $validator = Validator::make([$field => $value], [$field => NewProductDraft::LIFESTYLE_IMAGE_POSITION_RULES]);
+                            if ($validator->fails()) {
+                                throw ValidationException::withMessages([
+                                    'file' => 'Row '.($total + 1).': LIP must be a whole number from 1 to 4294967295.',
+                                ]);
+                            }
+                            $value = (int) $value;
+                        }
+
                         $data[$field] = $value === '' ? null : $value;
                     } elseif (isset($seoDraftMap[$normalized])) {
                         if ($value === '') {
@@ -297,6 +316,11 @@ final class NewProductDraftCsvImporter
                         $skippedPendingApproval++;
                         $pendingApprovalHandles[] = $draft->handle ?: $sku;
                     } else {
+                        if (isset($data['lifestyle_image_position'])) {
+                            $this->ensureLifestylePositionEditUnlocked($draft, $total + 1);
+                            NewProductDraft::query()->whereKey($draft->id)
+                                ->update(['lifestyle_image_position' => $data['lifestyle_image_position']]);
+                        }
                         if ($draft->uvp_short_paragraph !== $uvp) {
                             NewProductDraft::withoutEvents(fn () => $draft->update([
                                 'uvp_short_paragraph' => $uvp,
@@ -350,6 +374,9 @@ final class NewProductDraftCsvImporter
                 }
 
                 if ($draft) {
+                    if (isset($data['lifestyle_image_position'])) {
+                        $draft = NewProductDraft::query()->lockForUpdate()->findOrFail($draft->id);
+                    }
                     foreach ($this->protectedFieldConflicts($draft, $data) as $conflict) {
                         $protectedConflicts[] = $conflict;
                     }
@@ -391,6 +418,10 @@ final class NewProductDraftCsvImporter
                     $this->recordFailedSku($failedSkus, is_string($sku) ? $sku : null);
 
                     continue;
+                }
+
+                if ($draft && isset($data['lifestyle_image_position'])) {
+                    $this->ensureLifestylePositionEditUnlocked($draft, $total + 1);
                 }
 
                 if (! $draft) {
@@ -472,15 +503,25 @@ final class NewProductDraftCsvImporter
                 $seoReference = trim((string) ($sku ?: $handle ?: 'unknown product'));
                 if (StyleEditSelection::enabled() && (! $draft || $styleEditInputs !== [])) {
                     $looks = app(StyleEditSelection::class);
+                    $rowLabel = 'Row '.($rowOffset + 1)." ({$seoReference})";
+                    if ($styleEditInputs === []) {
+                        $instruction = $styleEditHeader === null
+                            ? 'Add the "'.StyleEditSelection::HEADER.'" column and fill it in.'
+                            : "Fill in the blank \"{$styleEditHeader}\" cell.";
+
+                        $none = StyleEditSelection::NONE;
+                        throw $looks->invalid("{$rowLabel}. {$instruction} Enter a valid Shop Your Vibe look or \"{$none}\" if none applies.");
+                    }
+
                     try {
-                        $selection = $looks->validate($styleEditInputs[0] ?? null);
+                        $selection = $looks->validate($styleEditInputs[0]);
                         foreach (array_slice($styleEditInputs, 1) as $alternate) {
                             if ($looks->validate($alternate) !== $selection) {
                                 throw $looks->invalid('Conflicting Style Edit columns.');
                             }
                         }
-                    } catch (\Illuminate\Validation\ValidationException $exception) {
-                        throw $looks->invalid($seoReference.': '.collect($exception->errors())->flatten()->first());
+                    } catch (ValidationException $exception) {
+                        throw $looks->invalid("{$rowLabel}, \"{$styleEditHeader}\". ".collect($exception->errors())->flatten()->first());
                     }
                     $existing = $draft?->tags ?? $owner->tags ?? null;
                     $data['tags'] = $looks->apply([
@@ -544,7 +585,12 @@ final class NewProductDraftCsvImporter
                     if ($payload !== []) {
                         $draft->payload = $mergedPayload;
                     }
-                    if (! StyleEditSelection::enabled() || $draft->isDirty()) {
+                    if (isset($data['lifestyle_image_position']) && array_diff(array_keys($draft->getDirty()), ['lifestyle_image_position']) === []) {
+                        if ($draft->isDirty('lifestyle_image_position')) {
+                            NewProductDraft::query()->whereKey($draft->id)
+                                ->update(['lifestyle_image_position' => $draft->lifestyle_image_position]);
+                        }
+                    } elseif (! StyleEditSelection::enabled() || $draft->isDirty()) {
                         $draft->save();
                         $draft->touch();
                         $this->syncImportedDraftToProduct($draft, $data, $payload);
@@ -1486,6 +1532,7 @@ final class NewProductDraftCsvImporter
      */
     private function syncImportedDraftToProduct(NewProductDraft $draft, array $data, array $payload): void
     {
+        unset($data['lifestyle_image_position']);
         $attributes = array_keys($data);
 
         if (! empty($payload)) {
@@ -1523,6 +1570,15 @@ final class NewProductDraftCsvImporter
         }
 
         $this->acceptImportedValuesOverShopifyWarnings($draft, $attributes);
+    }
+
+    private function ensureLifestylePositionEditUnlocked(NewProductDraft $draft, int $row): void
+    {
+        if ($draft->isActivelyEditedByAnotherUser(Auth::id())) {
+            throw ValidationException::withMessages([
+                'file' => "Row {$row}: LIP cannot be updated while another user is editing the draft.",
+            ]);
+        }
     }
 
     /**
