@@ -5,9 +5,11 @@ namespace App\Jobs;
 use App\Models\ChangeLog;
 use App\Models\DeletionRequest;
 use App\Models\NewProductDraft;
+use App\Models\Product;
 use App\Models\ShopifyMetafield;
 use App\Models\ShopifyRow;
 use App\Services\AdminNotification;
+use App\Services\ExternalAgentLifestyleSubmissionService;
 use App\Services\ShopifyDeletionService;
 use Filament\Notifications\Notification;
 use Illuminate\Bus\Queueable;
@@ -16,6 +18,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 class ProcessDeletionRequestJob implements ShouldQueue
@@ -29,7 +32,10 @@ class ProcessDeletionRequestJob implements ShouldQueue
         public ?int $completedByUserId = null,
     ) {}
 
-    public function handle(ShopifyDeletionService $shopifyDeletionService): void
+    public function handle(
+        ShopifyDeletionService $shopifyDeletionService,
+        ExternalAgentLifestyleSubmissionService $submissions,
+    ): void
     {
         $request = DeletionRequest::query()
             ->with('approvals')
@@ -54,7 +60,7 @@ class ProcessDeletionRequestJob implements ShouldQueue
                 };
             }
 
-            $this->cleanupLocalData($request, $record);
+            $this->cleanupLocalData($request, $record, $submissions);
 
             $this->createAuditLog($request, 'deletion_completed', $this->completedByUserId, [
                 'status' => 'completed',
@@ -115,45 +121,63 @@ class ProcessDeletionRequestJob implements ShouldQueue
         return $modelClass::query()->find($request->deletable_id);
     }
 
-    private function cleanupLocalData(DeletionRequest $request, ?Model $record): void
-    {
-        if (in_array($request->entity_type, ['product', 'draft'], true)) {
-            $importId = $request->import_id;
-            $handle = trim((string) ($request->entity_handle ?? ''));
+    private function cleanupLocalData(
+        DeletionRequest $request,
+        ?Model $record,
+        ExternalAgentLifestyleSubmissionService $submissions,
+    ): void {
+        $assetIds = [];
+        DB::transaction(function () use ($request, $record, $submissions, &$assetIds): void {
+            if (in_array($request->entity_type, ['product', 'draft'], true)) {
+                $importId = $request->import_id;
+                $handle = trim((string) ($request->entity_handle ?? ''));
 
-            if ($importId && $handle !== '') {
-                ShopifyRow::query()
-                    ->where('import_id', $importId)
-                    ->where('handle', $handle)
-                    ->delete();
+                if ($importId && $handle !== '') {
+                    ShopifyRow::query()
+                        ->where('import_id', $importId)
+                        ->where('handle', $handle)
+                        ->delete();
 
-                ShopifyMetafield::query()
-                    ->where('import_id', $importId)
-                    ->where('handle', $handle)
-                    ->delete();
+                    ShopifyMetafield::query()
+                        ->where('import_id', $importId)
+                        ->where('handle', $handle)
+                        ->delete();
+                }
             }
-        }
 
-        if ($request->entity_type === 'draft') {
-            $product = $record instanceof NewProductDraft
-                ? $record->product()->first()
-                : null;
+            if ($request->entity_type === 'draft') {
+                $product = $record instanceof NewProductDraft
+                    ? $record->product()->first()
+                    : null;
 
-            if ($product) {
-                $product->delete();
+                if ($product) {
+                    $assetIds = array_merge($assetIds, $submissions->releaseForProductDeletion($product));
+                    $product->delete();
+                }
             }
-        }
 
-        if ($record) {
-            $record->delete();
-        }
+            if ($record instanceof Product) {
+                $assetIds = array_merge($assetIds, $submissions->releaseForProductDeletion($record));
+            }
+
+            if ($record) {
+                $record->delete();
+            }
+        });
+
+        $submissions->deleteUnreferencedAssets($assetIds);
     }
 
     private function createAuditLog(DeletionRequest $request, string $field, ?int $changedBy, array $payload): void
     {
+        $productId = $request->entity_type === 'product' ? (int) $request->deletable_id : null;
+        if ($productId !== null && ! Product::query()->whereKey($productId)->exists()) {
+            $productId = null;
+        }
+
         ChangeLog::create([
             'import_id' => $request->import_id,
-            'product_id' => $request->entity_type === 'product' ? (int) $request->deletable_id : null,
+            'product_id' => $productId,
             'changed_by' => $changedBy,
             'model_type' => $request->deletable_type,
             'model_id' => $request->deletable_id,

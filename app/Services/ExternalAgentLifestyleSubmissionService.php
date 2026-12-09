@@ -9,6 +9,8 @@ use App\Models\Product;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
@@ -147,6 +149,54 @@ final class ExternalAgentLifestyleSubmissionService
         });
     }
 
+    /**
+     * Remove submission rows that would block product deletion. Returns the
+     * managed asset ids that belonged to those submissions.
+     *
+     * @return list<int>
+     */
+    public function releaseForProductDeletion(Product $product): array
+    {
+        $this->preserveSharedManagedFiles($product);
+        $assetIds = ExternalAgentLifestyleSubmission::query()
+            ->where('product_id', $product->id)
+            ->whereNotNull('image_asset_id')
+            ->pluck('image_asset_id')
+            ->map(fn (mixed $id): int => (int) $id)
+            ->unique()
+            ->values()
+            ->all();
+        ExternalAgentLifestyleSubmission::query()->where('product_id', $product->id)->delete();
+
+        return $assetIds;
+    }
+
+    /**
+     * @param  list<int>  $assetIds
+     */
+    public function deleteUnreferencedAssets(array $assetIds): void
+    {
+        foreach (array_unique($assetIds) as $assetId) {
+            if ($this->assetIsReferenced($assetId)) {
+                continue;
+            }
+            $asset = ImageAsset::query()->find($assetId);
+            if (! $asset instanceof ImageAsset) {
+                continue;
+            }
+            try {
+                $disk = trim((string) $asset->storage_disk) !== '' ? $asset->storage_disk : 'public';
+                Storage::disk($disk)->delete($asset->storage_path);
+                $asset->delete();
+            } catch (\Throwable $exception) {
+                Log::warning('Unreferenced lifestyle submission file could not be removed.', [
+                    'image_asset_id' => $assetId,
+                    'message' => $exception->getMessage(),
+                ]);
+            }
+        }
+    }
+
     public function reject(ExternalAgentLifestyleSubmission $submission, int $userId): ExternalAgentLifestyleSubmission
     {
         return DB::transaction(function () use ($submission, $userId): ExternalAgentLifestyleSubmission {
@@ -164,6 +214,56 @@ final class ExternalAgentLifestyleSubmissionService
 
             return $submission->fresh();
         });
+    }
+
+    private function preserveSharedManagedFiles(Product $product): void
+    {
+        $paths = Image::query()
+            ->where('product_id', $product->id)
+            ->whereNotNull('image_path')
+            ->pluck('image_path');
+        foreach ($paths as $path) {
+            $asset = ImageAsset::query()->where('storage_path', $path)->first();
+            if (! $asset instanceof ImageAsset || ! $this->assetIsReferencedByAnotherProduct($asset, $product)) {
+                continue;
+            }
+            DB::table('images')
+                ->where('product_id', $product->id)
+                ->where('image_path', $path)
+                ->update(['image_path' => null]);
+        }
+    }
+
+    private function assetIsReferencedByAnotherProduct(ImageAsset $asset, Product $product): bool
+    {
+        $usedByImage = Image::query()
+            ->where('product_id', '!=', $product->id)
+            ->where(function ($query) use ($asset): void {
+                $query->where('image_asset_id', $asset->id)
+                    ->orWhere('last_shopify_synced_image_asset_id', $asset->id)
+                    ->orWhere('image_path', $asset->storage_path);
+            })
+            ->exists();
+        if ($usedByImage) {
+            return true;
+        }
+
+        return ExternalAgentLifestyleSubmission::query()
+            ->where('product_id', '!=', $product->id)
+            ->where('image_asset_id', $asset->id)
+            ->exists();
+    }
+
+    private function assetIsReferenced(int $assetId): bool
+    {
+        if (ExternalAgentLifestyleSubmission::query()->where('image_asset_id', $assetId)->exists()) {
+            return true;
+        }
+
+        return Image::query()->where(function ($query) use ($assetId): void {
+            $query->where('image_asset_id', $assetId)
+                ->orWhere('last_shopify_synced_image_asset_id', $assetId);
+        })->exists();
     }
 
     private function validateRequest(string $alt, string $key, mixed $file): void
