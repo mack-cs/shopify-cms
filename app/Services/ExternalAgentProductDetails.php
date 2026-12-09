@@ -53,8 +53,8 @@ final class ExternalAgentProductDetails
                 'weight' => $variant->weight,
                 'weight_unit' => $variant->weight_unit,
             ])->all(),
-            'images' => $this->images($product, $bases),
-            'stack_components' => $this->components($evaluation, $bases),
+            'images' => $this->images($product, $bases, $agent),
+            'stack_components' => $this->components($evaluation, $bases, $agent),
             'generation_readiness' => $evaluation['status'],
             'blockers' => $evaluation['blockers'],
             'original_source_images' => $this->links->present($product, $evaluation['sources'], $agent),
@@ -76,7 +76,7 @@ final class ExternalAgentProductDetails
      * @param  array<int, string|null>  $bases
      * @return list<array<string, mixed>>
      */
-    private function images(Product $product, array $bases): array
+    private function images(Product $product, array $bases, string $agent): array
     {
         return $product->images->sortBy(fn (Image $image): string => sprintf(
             '%010d-%010d',
@@ -92,7 +92,7 @@ final class ExternalAgentProductDetails
             }
 
             return $image->relationLoaded('sourceImage') && $image->sourceImage !== null;
-        })->map(fn (Image $image): array => $this->image($image, $bases[$image->id] ?? null))->values()->all();
+        })->map(fn (Image $image): array => $this->image($image, $bases[$image->id] ?? null, $agent))->values()->all();
     }
 
     /**
@@ -100,7 +100,7 @@ final class ExternalAgentProductDetails
      * @param  array<int, string|null>  $bases
      * @return list<array<string, mixed>>
      */
-    private function components(array $evaluation, array $bases): array
+    private function components(array $evaluation, array $bases, string $agent): array
     {
         $rows = $evaluation['components'];
         $ids = array_column($rows, 'product_id');
@@ -109,11 +109,11 @@ final class ExternalAgentProductDetails
             'images.imageAsset',
         ])->get()->keyBy('id');
 
-        return array_map(function (array $row) use ($records, $bases): array {
+        return array_map(function (array $row) use ($records, $bases, $agent): array {
             $component = $records->get($row['product_id']);
 
             return $row + [
-                'images' => $component ? $this->images($component, $bases) : [],
+                'images' => $component ? $this->images($component, $bases, $agent) : [],
             ];
         }, $rows);
     }
@@ -121,7 +121,7 @@ final class ExternalAgentProductDetails
     /**
      * @return array<string, mixed>
      */
-    private function image(Image $image, ?string $basis): array
+    private function image(Image $image, ?string $basis, string $agent): array
     {
         $role = $this->evidence->currentDesignation($image)?->role;
 
@@ -130,7 +130,7 @@ final class ExternalAgentProductDetails
             'shopify_media_id' => $image->shopify_id,
             'position' => $image->position,
             'alt_text' => $image->alt_text,
-            'url' => ExternalAgentImageUrl::publicUrl($image),
+            'url' => ExternalAgentImageUrl::deliveryUrl($image, $agent),
             'ownership' => ImageOwnership::effective($image),
             'source_image_id' => $image->source_image_id,
             'role' => in_array($role, ['original', 'lifestyle'], true) ? $role : 'unclassified',

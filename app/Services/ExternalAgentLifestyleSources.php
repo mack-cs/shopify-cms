@@ -300,7 +300,7 @@ final class ExternalAgentLifestyleSources
     private function hasDeliverableImage(Product $product): bool
     {
         foreach ($product->images as $image) {
-            if (ExternalAgentImageUrl::publicUrl($image) !== null || ($image->imageAsset !== null && $this->usableAsset($image))) {
+            if (ExternalAgentImageUrl::available($image)) {
                 return true;
             }
         }

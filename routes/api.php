@@ -24,6 +24,11 @@ Route::get('/v1/products/{id}/lifestyle-sources/{imageId}', [ExternalAgentLifest
     ->middleware(['throttle:60,1', 'signed:relative'])
     ->name('external-agent.lifestyle-source');
 
+Route::get('/v1/products/{id}/gallery-images/{imageId}', [ExternalAgentLifestyleController::class, 'galleryImage'])
+    ->whereNumber(['id', 'imageId'])
+    ->middleware(['throttle:60,1', 'signed:relative'])
+    ->name('external-agent.gallery-image');
+
 // A procurement run downloads eight feeds and then posts its predictions. Keep
 // enough authenticated request headroom for retries and closely spaced reruns.
 Route::middleware(['analytics.token', 'throttle:60,1'])->prefix('analytics')->group(function (): void {

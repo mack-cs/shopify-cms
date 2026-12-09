@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\Image;
 use App\Models\NewProductDraft;
 use App\Models\Product;
 use App\Services\ExternalAgentLifestyleSources;
@@ -75,26 +76,40 @@ final class ExternalAgentLifestyleController
                 continue;
             }
 
-            $asset = $image->imageAsset;
-            try {
-                $stream = Storage::disk($asset->storage_disk)->readStream($asset->storage_path);
-            } catch (Throwable) {
-                abort(404);
-            }
-            abort_unless(is_resource($stream), 404);
+            return $this->streamStored(
+                $image->imageAsset->storage_disk,
+                $image->imageAsset->storage_path,
+                $image->imageAsset->mime_type,
+            );
+        }
 
-            return response()->stream(static function () use ($stream): void {
-                try {
-                    fpassthru($stream);
-                } finally {
-                    fclose($stream);
-                }
-            }, 200, [
-                'Content-Type' => $asset->mime_type,
-                'Cache-Control' => 'private, no-store',
-                'Referrer-Policy' => 'no-referrer',
-                'X-Content-Type-Options' => 'nosniff',
-            ]);
+        abort(404);
+    }
+
+    public function galleryImage(Request $request, string $id, string $imageId): Response
+    {
+        $agent = $request->query('agent');
+        $agents = (array) config('external_agent.token_hashes');
+        $product = is_string($agent) && is_string($agents[$agent] ?? null)
+            ? $this->access->galleryProduct((int) $id)
+            : null;
+        $image = $product?->images()->with('imageAsset')->whereKey($imageId)->first();
+        if (! $image instanceof Image) {
+            abort(404);
+        }
+        if ($request->query('version') !== (string) (int) $image->photograph_version) {
+            abort(404);
+        }
+
+        $asset = $image->imageAsset;
+        if ($asset !== null && $asset->isAvailable() && $request->query('sha256') === $asset->sha256) {
+            return $this->streamStored($asset->storage_disk, $asset->storage_path, $asset->mime_type);
+        }
+
+        $path = trim((string) $image->image_path);
+        if (($asset === null || ! $asset->isAvailable()) && $path !== '' && $request->query('sha256') === ''
+            && Storage::disk('public')->exists($path)) {
+            return $this->streamStored('public', $path, 'image/jpeg');
         }
 
         abort(404);
@@ -156,6 +171,29 @@ final class ExternalAgentLifestyleController
         }
 
         return response()->json(['message' => 'Product not found.'], 404);
+    }
+
+    private function streamStored(string $disk, string $path, ?string $mime): Response
+    {
+        try {
+            $stream = Storage::disk($disk)->readStream($path);
+        } catch (Throwable) {
+            abort(404);
+        }
+        abort_unless(is_resource($stream), 404);
+
+        return response()->stream(static function () use ($stream): void {
+            try {
+                fpassthru($stream);
+            } finally {
+                fclose($stream);
+            }
+        }, 200, [
+            'Content-Type' => $mime ?: 'application/octet-stream',
+            'Cache-Control' => 'private, no-store',
+            'Referrer-Policy' => 'no-referrer',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
     }
 
     private function submissionResponse(array $result, Product $product): JsonResponse

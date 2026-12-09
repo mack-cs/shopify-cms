@@ -122,6 +122,25 @@ final class ExternalAgentProductAccess
     }
 
     /**
+     * A product whose gallery the agent may already see: the read allowlist,
+     * or the unique active component exception used by stack details.
+     */
+    public function galleryProduct(int $id): ?Product
+    {
+        $readable = $this->products()->find($id);
+        if ($readable instanceof Product) {
+            return $readable;
+        }
+
+        $product = $this->identifiedProducts()->whereKey($id)->first();
+        if (! $product instanceof Product) {
+            return null;
+        }
+
+        return strtolower(trim((string) $product->status)) === 'active' ? $product : null;
+    }
+
+    /**
      * @return list<string>
      */
     public function writeStatuses(): array
