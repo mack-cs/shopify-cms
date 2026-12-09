@@ -16,6 +16,7 @@ use Filament\Forms\Components\Placeholder;
 use Filament\Forms\Components\Section;
 use Filament\Forms\Components\Select;
 use Filament\Forms\Components\TextInput;
+use Filament\Forms\Components\Toggle;
 use Filament\Forms\Concerns\InteractsWithForms;
 use Filament\Forms\Contracts\HasForms;
 use Filament\Forms\Form;
@@ -51,6 +52,7 @@ class ImportShopifyProductImages extends Page implements HasForms
     {
         $this->form->fill([
             's3_prefix' => now()->toDateString(),
+            'originals_for_generation' => false,
         ]);
     }
 
@@ -71,6 +73,10 @@ class ImportShopifyProductImages extends Page implements HasForms
                         Placeholder::make('normalized_prefix')
                             ->label('Normalized prefix')
                             ->content(fn (): string => $this->normalizedPrefixPreview()),
+                        Toggle::make('originals_for_generation')
+                            ->label('Original product images for AI lifestyle generation')
+                            ->default(false)
+                            ->helperText('Enable only when every image in this import is an original product photograph.'),
                         Placeholder::make('alt_text_csv_status')
                             ->label('Alt text CSV')
                             ->content(fn (): HtmlString => $this->altTextCsvStatusHtml()),
@@ -199,6 +205,7 @@ class ImportShopifyProductImages extends Page implements HasForms
 
         $batch = ShopifyImageImportBatch::create([
             's3_prefix' => $prefix,
+            'originals_for_generation' => (bool) ($state['originals_for_generation'] ?? false),
             'status' => ShopifyImageImportBatch::STATUS_PENDING,
             'created_by' => Auth::id(),
         ]);
@@ -214,6 +221,7 @@ class ImportShopifyProductImages extends Page implements HasForms
 
         $this->form->fill([
             's3_prefix' => $prefix,
+            'originals_for_generation' => false,
         ]);
     }
 

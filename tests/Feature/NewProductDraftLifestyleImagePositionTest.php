@@ -207,14 +207,69 @@ it('displays the position on the draft page and lets an authorized editor correc
 
     $page = Livewire::test(EditNewProductDraft::class, ['record' => $draft->id])
         ->assertSee('Lifestyle Image Position (LIP)')
-        ->callAction('editLifestyleImagePosition', data: ['position' => '0'])
-        ->assertHasActionErrors(['position'])
-        ->callAction('editLifestyleImagePosition', data: ['position' => '11'])
-        ->assertHasNoActionErrors();
+        ->assertSee('Edit LIP')
+        ->callFormComponentAction('lifestyle_image_position_display', 'editLifestyleImagePosition', ['position' => '0'])
+        ->assertHasFormComponentActionErrors(['position'])
+        ->setFormComponentActionData(['position' => '11'])
+        ->callMountedFormComponentAction()
+        ->assertHasNoFormComponentActionErrors();
     expect($draft->refresh()->lifestyle_image_position)->toBe(11);
-    $page->callAction('editLifestyleImagePosition', data: ['position' => ''])->assertHasNoActionErrors();
+    $page->callFormComponentAction('lifestyle_image_position_display', 'editLifestyleImagePosition', ['position' => ''])
+        ->assertHasNoFormComponentActionErrors()->assertSee('Not set');
     expect($draft->refresh()->lifestyle_image_position)->toBeNull()
         ->and($draft->approval_version)->toBe($version);
     Bus::assertNothingDispatched();
     Http::assertNothingSent();
+});
+
+it('sets an unspecified LIP and exposes it through both scoped API representations', function (): void {
+    $user = User::factory()->create();
+    $user->assignRole(Role::findOrCreate(RolesEnum::Admin->value));
+    $this->actingAs($user);
+    config([
+        'external_agent.token_hashes' => ['lip-editor-test' => hash('sha256', 'fixture-token')],
+        'external_agent.read_statuses' => ['draft'],
+    ]);
+    $import = Import::create(['filename' => 'lip-linked.csv', 'mode' => 'overwrite', 'status' => 'ready', 'created_by' => $user->id]);
+    $product = Product::withoutEvents(fn () => Product::create([
+        'import_id' => $import->id, 'handle' => 'lip-linked', 'title' => 'Linked stack',
+        'shopify_id' => 'gid://shopify/Product/7100', 'status' => 'draft', 'is_bundle' => true,
+    ]));
+    $draft = NewProductDraft::withoutEvents(fn () => NewProductDraft::create([
+        'sku' => 'LIP-LINKED', 'handle' => $product->handle, 'shopify_id' => $product->shopify_id, 'title' => $product->title,
+    ]));
+    $image = Image::withoutEvents(fn () => Image::create(['product_id' => $product->id, 'position' => 1]));
+    $productBefore = $product->refresh()->getRawOriginal();
+    $imageBefore = $image->refresh()->getRawOriginal();
+
+    Livewire::test(EditNewProductDraft::class, ['record' => $draft->id])
+        ->assertSee('Not set')
+        ->callFormComponentAction('lifestyle_image_position_display', 'editLifestyleImagePosition', ['position' => '9'])
+        ->assertHasNoFormComponentActionErrors();
+
+    $this->withToken('fixture-token')->getJson("/api/v1/product-drafts/{$draft->id}")->assertOk()
+        ->assertJsonPath('data.lifestyle_image_position', 9);
+    $this->getJson("/api/v1/products/{$product->id}")->assertOk()->assertJsonPath('data.lifestyle_image_position', 9);
+    expect($product->refresh()->getRawOriginal())->toBe($productBefore)
+        ->and($image->refresh()->getRawOriginal())->toBe($imageBefore);
+    Bus::assertNothingDispatched();
+    Http::assertNothingSent();
+});
+
+it('disables the inline LIP action during pending approval or another editor session', function (): void {
+    $user = User::factory()->create();
+    $user->assignRole(Role::findOrCreate(RolesEnum::Admin->value));
+    $other = User::factory()->create();
+    $this->actingAs($user);
+    $draft = NewProductDraft::create(['sku' => 'LIP-FORM-LOCK', 'title' => 'Locked draft', 'lifestyle_image_position' => 4])->refresh();
+    $approval = $draft->approvals()->create(['user_id' => $other->id, 'approval_version' => $draft->approval_version]);
+
+    Livewire::test(EditNewProductDraft::class, ['record' => $draft->id])
+        ->assertFormComponentActionDisabled('lifestyle_image_position_display', 'editLifestyleImagePosition');
+    $approval->delete();
+    $draft->releaseEditLock($user->id);
+    expect($draft->acquireEditLock($other->id))->toBeTrue();
+    Livewire::test(EditNewProductDraft::class, ['record' => $draft->id])
+        ->assertFormComponentActionDisabled('lifestyle_image_position_display', 'editLifestyleImagePosition');
+    expect($draft->refresh()->lifestyle_image_position)->toBe(4);
 });

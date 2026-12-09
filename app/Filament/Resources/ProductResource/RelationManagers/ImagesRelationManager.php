@@ -4,12 +4,17 @@ namespace App\Filament\Resources\ProductResource\RelationManagers;
 
 use App\Enums\RolesEnum;
 use App\Filament\Resources\ProductResource;
+use App\Models\ExternalAgentLifestyleSubmission;
 use App\Models\Image;
+use App\Models\ImageAsset;
 use App\Models\NewProductDraft;
 use App\Models\Product;
 use App\Models\Variant;
 use App\Services\AdminNotification;
+use App\Services\ExternalAgentLifestyleSources;
+use App\Services\ExternalAgentLifestyleSubmissionService;
 use App\Services\ImageAltTextBackfillService;
+use App\Services\ImageGenerationEvidence;
 use Filament\Notifications\Notification;
 use Filament\Forms;
 use Filament\Forms\Components\Section;
@@ -152,6 +157,10 @@ class ImagesRelationManager extends RelationManager
                 ->size(50)
                 ->checkFileExistence(false)
                 ->getStateUsing(fn (Image $record) => $this->normalizeImageUrl($record->src) ?? $record->backupPublicUrl()),
+            Tables\Columns\TextColumn::make('generation_source')
+                ->label('AI source')
+                ->state(fn (Image $record): string => app(ImageGenerationEvidence::class)->label($record))
+                ->toggleable(),
             Tables\Columns\IconColumn::make('duplicate_position')
                 ->label('Duplicate')
                 ->boolean()
@@ -282,6 +291,48 @@ class ImagesRelationManager extends RelationManager
                 ->label('Hidden Duplicate')
                 ->visible(fn (): bool => $this->canViewHiddenDuplicates()),
         ])->headerActions([
+            Tables\Actions\Action::make('clearUnavailableGenerationSources')
+                ->label('Clear unavailable AI sources')
+                ->visible(fn (): bool => ProductResource::canEdit($this->getOwnerRecord()))
+                ->requiresConfirmation()
+                ->modalDescription('Clear explicit source selections for photographs that were deleted or replaced.')
+                ->action(function (ImageGenerationEvidence $evidence): void {
+                    $product = $this->getOwnerRecord();
+                    abort_unless(ProductResource::canEdit($product), 403);
+                    $evidence->clearUnavailableSelections($product, (int) Auth::id());
+                }),
+            Tables\Actions\Action::make('approveApiLifestyleUpdate')
+                ->label('API Update')
+                ->visible(fn (): bool => $this->pendingLifestyleSubmission() instanceof ExternalAgentLifestyleSubmission
+                    && ProductResource::canEdit($this->getOwnerRecord()))
+                ->modalHeading('API Update')
+                ->modalDescription('Approve this lifestyle image to add it to the gallery. Shopify is not updated by this action.')
+                ->modalContent(fn (): HtmlString => $this->lifestyleSubmissionPreview())
+                ->modalSubmitActionLabel('Add to gallery')
+                ->action(function (ExternalAgentLifestyleSubmissionService $submissions): void {
+                    $product = $this->getOwnerRecord();
+                    abort_unless(ProductResource::canEdit($product), 403);
+                    $submission = $this->pendingLifestyleSubmission();
+                    abort_unless($submission instanceof ExternalAgentLifestyleSubmission, 404);
+                    $submissions->approve($submission, (int) Auth::id());
+                    AdminNotification::send(
+                        Notification::make()->title('Lifestyle image added')->success()
+                    );
+                }),
+            Tables\Actions\Action::make('rejectApiLifestyleUpdate')
+                ->label('Reject API Update')
+                ->color('danger')
+                ->visible(fn (): bool => $this->pendingLifestyleSubmission() instanceof ExternalAgentLifestyleSubmission
+                    && ProductResource::canEdit($this->getOwnerRecord()))
+                ->requiresConfirmation()
+                ->modalDescription('Rejecting leaves the current gallery unchanged.')
+                ->action(function (ExternalAgentLifestyleSubmissionService $submissions): void {
+                    $product = $this->getOwnerRecord();
+                    abort_unless(ProductResource::canEdit($product), 403);
+                    $submission = $this->pendingLifestyleSubmission();
+                    abort_unless($submission instanceof ExternalAgentLifestyleSubmission, 404);
+                    $submissions->reject($submission, (int) Auth::id());
+                }),
             Tables\Actions\CreateAction::make()
                 ->mutateFormDataUsing(fn (array $data): array => $this->normalizeFormData($data))
                 ->after(function (): void {
@@ -359,6 +410,31 @@ class ImagesRelationManager extends RelationManager
                     );
                 }),
         ])->actions([
+            Tables\Actions\Action::make('editGenerationSource')
+                ->label('AI source')
+                ->visible(fn (Image $record): bool => ProductResource::canEdit($this->getOwnerRecord())
+                    && $record->image_asset_id !== null && $record->source_image_id === null
+                    && $record->ownership !== \App\Services\ImageOwnership::COMPONENT_INHERITED
+                    && ! $record->is_duplicate_hidden)
+                ->fillForm(function (Image $record, ImageGenerationEvidence $evidence): array {
+                    $current = $evidence->currentDesignation($record);
+                    $pin = $record->imageAsset ? ImageGenerationEvidence::pin($record, $record->imageAsset) : [];
+
+                    return $pin + ['role' => $current?->role ?? 'unclassified', 'selected' => (bool) ($current?->selected)];
+                })
+                ->form([
+                    Forms\Components\Select::make('role')->label('Photo role')
+                        ->options(ImageGenerationEvidence::ROLES)->required(),
+                    Forms\Components\Toggle::make('selected')->label('Use this photograph for AI lifestyle generation')
+                        ->helperText('Select Original product photograph to use this image.'),
+                    Forms\Components\Hidden::make('asset_id'),
+                    Forms\Components\Hidden::make('sha256'),
+                    Forms\Components\Hidden::make('photograph_version'),
+                ])
+                ->action(function (Image $record, array $data, ImageGenerationEvidence $evidence): void {
+                    abort_unless(ProductResource::canEdit($this->getOwnerRecord()), 403);
+                    $evidence->designate($record, $data['role'], (bool) ($data['selected'] ?? false), (int) Auth::id(), $data);
+                }),
             Tables\Actions\EditAction::make()
                 ->visible(fn (Image $record): bool => $record->sync_state !== Image::SYNC_STATE_REMOTE_DELETED
                     && !$record->is_duplicate_hidden)
@@ -784,6 +860,56 @@ HTML);
         $maxPosition = (int) ($this->getOwnerRecord()?->images()->max('position') ?? 0);
 
         return $maxPosition + 1;
+    }
+
+    private function pendingLifestyleSubmission(): ?ExternalAgentLifestyleSubmission
+    {
+        $product = $this->getOwnerRecord();
+        if (! $product instanceof Product) {
+            return null;
+        }
+
+        return ExternalAgentLifestyleSubmission::query()
+            ->where('product_id', $product->id)
+            ->where('status', ExternalAgentLifestyleSubmission::STATUS_PENDING)
+            ->orderBy('id')
+            ->first();
+    }
+
+    private function lifestyleSubmissionPreview(): HtmlString
+    {
+        $submission = $this->pendingLifestyleSubmission();
+        if (! $submission instanceof ExternalAgentLifestyleSubmission) {
+            return new HtmlString('');
+        }
+
+        $asset = $submission->imageAsset;
+        $preview = '';
+        if ($asset instanceof ImageAsset && $asset->isAvailable()) {
+            try {
+                $disk = Storage::disk($asset->storage_disk ?: 'public');
+                $url = ($asset->storage_disk ?: 'public') === 's3'
+                    ? $disk->temporaryUrl($asset->storage_path, now()->addMinutes(15))
+                    : $disk->url($asset->storage_path);
+                $preview = '<img src="'.e($url).'" alt="" style="max-width:240px;max-height:240px">';
+            } catch (\Throwable) {
+                $preview = '';
+            }
+        }
+
+        $product = $this->getOwnerRecord();
+        $effective = $product instanceof Product
+            ? app(ExternalAgentLifestyleSources::class)->effectiveLifestylePosition($product, (int) $submission->lifestyle_image_position)
+            : null;
+
+        return new HtmlString(
+            '<p><strong>Agent:</strong> '.e($submission->agent).'</p>'
+            .'<p><strong>Submitted:</strong> '.e((string) $submission->created_at).'</p>'
+            .'<p><strong>Requested position:</strong> '.(int) $submission->lifestyle_image_position.'</p>'
+            .'<p><strong>Insertion position:</strong> '.e($effective === null ? 'Not available until the gallery order is resolved.' : (string) $effective).'</p>'
+            .'<p><strong>Alt text:</strong> '.e($submission->alt_text).'</p>'
+            .$preview
+        );
     }
 
     private function bumpOwnerApprovalVersion(): void

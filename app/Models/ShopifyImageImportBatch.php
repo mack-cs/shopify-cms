@@ -26,6 +26,7 @@ class ShopifyImageImportBatch extends Model
 
     protected $fillable = [
         's3_prefix',
+        'originals_for_generation',
         'status',
         'total_files',
         'matched_count',
@@ -48,6 +49,7 @@ class ShopifyImageImportBatch extends Model
     ];
 
     protected $casts = [
+        'originals_for_generation' => 'boolean',
         'alt_text_csv_found' => 'boolean',
         'alt_text_report' => 'array',
         'rebuild_stack_product_ids' => 'array',

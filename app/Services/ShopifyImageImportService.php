@@ -169,6 +169,22 @@ class ShopifyImageImportService
 
         $rejectedKeys = $this->rejectedFilenameVersions($keys);
 
+        if ($batch->originals_for_generation) {
+            foreach ($keys as $key) {
+                $sku = $this->imageIdentityFromKey($key)['sku'];
+                $product = $this->findProductBySku($sku);
+                $item = ShopifyImageImportItem::query()->firstOrCreate(['batch_id' => $batch->id, 's3_key' => $key], [
+                    'sku' => $sku,
+                    'product_id' => $product?->id,
+                    'shopify_product_id' => $product?->shopify_id,
+                    'status' => ShopifyImageImportItem::STATUS_PENDING,
+                ]);
+                if ($item->product_id === null && $product) {
+                    $item->update(['product_id' => $product->id, 'shopify_product_id' => $product->shopify_id]);
+                }
+            }
+        }
+
         foreach ($keys as $key) {
             $result = isset($rejectedKeys[$key])
                 ? $this->rejectImageKey($batch->fresh() ?? $batch, $key, $rejectedKeys[$key])
@@ -421,6 +437,8 @@ class ShopifyImageImportService
             return $this->imageImportResult($item, false, true, null, null, null);
         }
 
+        $declaredProductId = $item->product_id;
+        $declaredShopifyId = $item->shopify_product_id;
         $item->forceFill([
             'product_id' => $product->id,
             'shopify_product_id' => $product->shopify_id,
@@ -428,7 +446,10 @@ class ShopifyImageImportService
 
         try {
             $asset = $this->storeS3ImageAsAsset($key);
-            $prepared = $this->prepareImageForImport($product, $asset, basename($key), $position, (int) $identity['filename_version']);
+            $prepared = $this->prepareImageForImport(
+                $product, $asset, basename($key), $position, (int) $identity['filename_version'],
+                bindManagedAsset: $batch->originals_for_generation,
+            );
             $image = $prepared['image'];
             $alreadySynced = $prepared['already_synced'];
             $product = $product->fresh() ?? $product;
@@ -441,6 +462,19 @@ class ShopifyImageImportService
                 ? "{$positionLabel} already matched the imported file. Shopify was left unchanged."
                 : "{$positionLabel} was saved. Shopify sync is pending approval.";
 
+            if ($batch->originals_for_generation) {
+                $owners = Variant::query()->whereRaw('LOWER(TRIM(sku)) = ?', [mb_strtolower(trim($sku))])
+                    ->distinct()->pluck('product_id');
+                $verified = (int) $declaredProductId === (int) $product->id && $declaredShopifyId === $product->shopify_id
+                    && filled($product->shopify_id) && $owners->count() === 1;
+                $item->forceFill([
+                    'original_image_id' => $verified ? $image->id : null,
+                    'original_evidence' => $verified ? ImageGenerationEvidence::pin($image, $asset) : null,
+                ]);
+                if (! $verified && $declaredProductId !== null) {
+                    $item->forceFill(['product_id' => $declaredProductId, 'shopify_product_id' => $declaredShopifyId]);
+                }
+            }
             $this->markItem($item, ShopifyImageImportItem::STATUS_UPDATED, $message);
 
             return $this->imageImportResult(
@@ -498,7 +532,7 @@ class ShopifyImageImportService
     /**
      * @return array{image:Image, already_synced:bool}
      */
-    private function prepareImageForImport(Product $product, ImageAsset $asset, string $filename, int $position = 1, int $filenameVersion = 1): array
+    private function prepareImageForImport(Product $product, ImageAsset $asset, string $filename, int $position = 1, int $filenameVersion = 1, bool $bindManagedAsset = false): array
     {
         $mutex = new ImageSyncMutex;
         if (! $mutex->acquire((int) $product->id)) {
@@ -509,19 +543,19 @@ class ShopifyImageImportService
             $mutex->assertOwned();
             $boundary = app(StackSynchronizationBoundary::class)->acquireForComponent((int) $product->id);
 
-            return $this->prepareImageForImportLocked($product, $asset, $filename, $position, $filenameVersion);
+            return $this->prepareImageForImportLocked($product, $asset, $filename, $position, $filenameVersion, $bindManagedAsset);
         } finally {
             $boundary?->release();
             $mutex->release();
         }
     }
 
-    private function prepareImageForImportLocked(Product $product, ImageAsset $asset, string $filename, int $position = 1, int $filenameVersion = 1): array
+    private function prepareImageForImportLocked(Product $product, ImageAsset $asset, string $filename, int $position = 1, int $filenameVersion = 1, bool $bindManagedAsset = false): array
     {
         $position = max(1, $position);
         $filenameVersion = max(1, $filenameVersion);
 
-        return DB::transaction(function () use ($product, $asset, $filename, $position, $filenameVersion): array {
+        return DB::transaction(function () use ($product, $asset, $filename, $position, $filenameVersion, $bindManagedAsset): array {
             Product::query()->whereKey($product->id)->lockForUpdate()->firstOrFail();
             $atPosition = $product->allImages()->active()->where('position', $position)->lockForUpdate()->get();
             $inheritedAtPosition = $product->isStackProduct()
@@ -594,7 +628,7 @@ class ShopifyImageImportService
             if ($inheritedAtPosition->isNotEmpty()) {
                 $this->relocateInheritedPhotographs($product, $inheritedAtPosition, $position);
             }
-            Image::withoutEvents(function () use ($image, $asset, $filename, $filenameVersion, $hasShopifyId, $needsSync, $alreadySynced, $position, $replacedPhotograph, $photographMatches, $product): void {
+            Image::withoutEvents(function () use ($image, $asset, $filename, $filenameVersion, $hasShopifyId, $needsSync, $alreadySynced, $position, $replacedPhotograph, $photographMatches, $product, $bindManagedAsset): void {
                 $attributes = [
                     'image_asset_id' => $asset->id,
                     'image_path' => null,
@@ -648,7 +682,10 @@ class ShopifyImageImportService
                     $attributes['ownership'] = \App\Services\ImageOwnership::STACK_OWNED;
                 }
                 if ($photographMatches) {
-                    unset($attributes['image_asset_id'], $attributes['image_path']);
+                    unset($attributes['image_path']);
+                    if (! $bindManagedAsset) {
+                        unset($attributes['image_asset_id']);
+                    }
                     $attributes['photograph_version'] = max(1, (int) $image->photograph_version);
                     $attributes['alt_text_version'] = max(1, (int) $image->alt_text_version);
                 }

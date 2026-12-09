@@ -281,6 +281,15 @@ class ProductImageBackupService
         return 'backed_up';
     }
 
+    public function storeManagedUpload(
+        string $bytes,
+        ?string $extension,
+        ?string $mimeType,
+        ?string $originalFilename,
+    ): ImageAsset {
+        return $this->storeBytesAsAsset($bytes, $extension, $mimeType, $originalFilename, null);
+    }
+
     private function storeBytesAsAsset(
         string $bytes,
         ?string $extension,

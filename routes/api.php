@@ -1,9 +1,28 @@
 <?php
 
 use App\Http\Controllers\EngravedBeadProcurementContractController;
+use App\Http\Controllers\ExternalAgentLifestyleController;
+use App\Http\Controllers\ExternalAgentProductController;
 use App\Http\Controllers\ProcurementPredictionController;
 use App\Http\Controllers\ShopifyAnalyticsExportController;
+use App\Http\Middleware\RequireExternalAgentToken;
 use Illuminate\Support\Facades\Route;
+
+Route::middleware([RequireExternalAgentToken::class, 'throttle:60,1'])->prefix('v1')->group(function (): void {
+    Route::get('/lifestyle-candidates', [ExternalAgentLifestyleController::class, 'candidates']);
+    Route::get('/products/{id}/lifestyle-readiness', [ExternalAgentLifestyleController::class, 'readiness'])->whereNumber('id');
+    Route::get('/products', [ExternalAgentProductController::class, 'products']);
+    Route::get('/products/{id}', [ExternalAgentProductController::class, 'product'])->whereNumber('id');
+    Route::post('/products/{id}/lifestyle-submissions', [ExternalAgentLifestyleController::class, 'store'])->whereNumber('id');
+    Route::post('/lifestyle-submissions', [ExternalAgentLifestyleController::class, 'storeBySku']);
+    Route::get('/product-drafts', [ExternalAgentProductController::class, 'drafts']);
+    Route::get('/product-drafts/{id}', [ExternalAgentProductController::class, 'draft'])->whereNumber('id');
+});
+
+Route::get('/v1/products/{id}/lifestyle-sources/{imageId}', [ExternalAgentLifestyleController::class, 'download'])
+    ->whereNumber(['id', 'imageId'])
+    ->middleware(['throttle:60,1', 'signed:relative'])
+    ->name('external-agent.lifestyle-source');
 
 // A procurement run downloads eight feeds and then posts its predictions. Keep
 // enough authenticated request headroom for retries and closely spaced reruns.

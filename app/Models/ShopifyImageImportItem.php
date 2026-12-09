@@ -24,7 +24,11 @@ class ShopifyImageImportItem extends Model
         'status',
         'message',
         'alt_message',
+        'original_image_id',
+        'original_evidence',
     ];
+
+    protected $casts = ['original_evidence' => 'array'];
 
     public function batch(): BelongsTo
     {

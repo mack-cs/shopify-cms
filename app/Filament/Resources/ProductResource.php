@@ -8,6 +8,7 @@ use App\Enums\PermissionEnum;
 use App\Enums\RolesEnum;
 use App\Models\User;
 use App\Models\Status;
+use App\Models\ExternalAgentLifestyleSubmission;
 use App\Models\Product;
 use App\Models\Approval;
 use App\Models\DeletionRequest;
@@ -1347,6 +1348,27 @@ class ProductResource extends Resource
                 })
                 ->query(fn (Builder $query, array $data): Builder => app(SkuListFilterService::class)
                     ->applyToProducts($query, $data['skus'] ?? null)),
+            TernaryFilter::make('pending_api_lifestyle_update')
+                ->label('API Update')
+                ->placeholder('All products')
+                ->trueLabel('Pending API update')
+                ->falseLabel('No pending API update')
+                ->queries(
+                    true: fn (Builder $query): Builder => $query->whereHas(
+                        'lifestyleSubmissions',
+                        fn (Builder $submissions): Builder => $submissions->where(
+                            'status',
+                            ExternalAgentLifestyleSubmission::STATUS_PENDING,
+                        ),
+                    ),
+                    false: fn (Builder $query): Builder => $query->whereDoesntHave(
+                        'lifestyleSubmissions',
+                        fn (Builder $submissions): Builder => $submissions->where(
+                            'status',
+                            ExternalAgentLifestyleSubmission::STATUS_PENDING,
+                        ),
+                    ),
+                ),
              Filter::make('recently_edited_today')
                 ->label('Recently Edited Today')
                 ->indicator('Recently Edited Today')

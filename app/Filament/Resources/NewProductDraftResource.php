@@ -1301,8 +1301,40 @@ class NewProductDraftResource extends Resource
                     Section::make('Images')
                         ->schema([
                     Placeholder::make('lifestyle_image_position_display')
+                        ->key(fn (Placeholder $component): string => $component->getStatePath())
                         ->label('Lifestyle Image Position (LIP)')
-                        ->content(fn (?NewProductDraft $record): string => (string) ($record?->lifestyle_image_position ?? 'Not set')),
+                        ->content(fn (?NewProductDraft $record): string => (string) ($record?->lifestyle_image_position ?? 'Not set'))
+                        ->hintAction(FormAction::make('editLifestyleImagePosition')
+                            ->label('Edit LIP')
+                            ->modalHeading('Edit Lifestyle Image Position (LIP)')
+                            ->modalSubmitActionLabel('Save LIP')
+                            ->visible(fn (?NewProductDraft $record): bool => $record?->exists && self::canEdit($record))
+                            ->disabled(fn (NewProductDraft $record): bool => $record->isPendingApproval() || $record->isActivelyEditedByAnotherUser(Auth::id()))
+                            ->tooltip(fn (NewProductDraft $record): ?string => $record->isPendingApproval()
+                                ? 'This draft is pending approval.'
+                                : ($record->isActivelyEditedByAnotherUser(Auth::id()) ? 'Another user is editing this draft.' : null))
+                            ->fillForm(fn (NewProductDraft $record): array => ['position' => $record->fresh()->lifestyle_image_position])
+                            ->form([
+                                TextInput::make('position')
+                                    ->label('Lifestyle Image Position (LIP)')
+                                    ->rules(NewProductDraft::LIFESTYLE_IMAGE_POSITION_RULES)
+                                    ->helperText('Enter a positive whole number, or leave blank to clear.'),
+                            ])
+                            ->action(function (NewProductDraft $record, array $data): void {
+                                DB::transaction(function () use ($record, $data): void {
+                                    $draft = NewProductDraft::query()->lockForUpdate()->findOrFail($record->getKey());
+                                    abort_unless(self::canEdit($draft), 403);
+
+                                    if ($draft->isPendingApproval() || $draft->isActivelyEditedByAnotherUser(Auth::id())) {
+                                        throw ValidationException::withMessages(['position' => 'This draft is currently locked for editing.']);
+                                    }
+
+                                    $position = filled($data['position'] ?? null) ? (int) $data['position'] : null;
+                                    NewProductDraft::query()->whereKey($draft->id)->update(['lifestyle_image_position' => $position]);
+                                    $record->lifestyle_image_position = $position;
+                                    $record->syncOriginalAttribute('lifestyle_image_position');
+                                });
+                            })),
                     Placeholder::make('image_preview')
                         ->label('Preview')
                         ->content(function (Get $get, ?NewProductDraft $record): HtmlString {

@@ -15,12 +15,9 @@ use App\Services\StackSellabilityShopifyPushService;
 use App\Services\StackSellabilitySlackNotifier;
 use Filament\Notifications\Notification;
 use Filament\Actions;
-use Filament\Forms\Components\TextInput;
 use Filament\Resources\Pages\EditRecord;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\HtmlString;
-use Illuminate\Validation\ValidationException;
 
 class EditNewProductDraft extends EditRecord
 {
@@ -142,36 +139,6 @@ class EditNewProductDraft extends EditRecord
     protected function getHeaderActions(): array
     {
         return [
-            Actions\Action::make('editLifestyleImagePosition')
-                ->label('Lifestyle Image Position (LIP)')
-                ->disabled(fn (): bool => $this->isLockedByAnotherUser() || $this->isPendingApprovalLocked())
-                ->fillForm(fn (): array => ['position' => $this->record->fresh()->lifestyle_image_position])
-                ->form([
-                    TextInput::make('position')
-                        ->label('Lifestyle Image Position (LIP)')
-                        ->rules(NewProductDraft::LIFESTYLE_IMAGE_POSITION_RULES)
-                        ->helperText('Leave blank to clear the position.'),
-                ])
-                ->action(function (array $data): void {
-                    DB::transaction(function () use ($data): void {
-                        $draft = NewProductDraft::query()->lockForUpdate()->findOrFail($this->record->getKey());
-                        abort_unless(NewProductDraftResource::canEdit($draft), 403);
-
-                        if ($draft->isPendingApproval() || $draft->isActivelyEditedByAnotherUser(Auth::id())) {
-                            throw ValidationException::withMessages(['position' => 'This draft is currently locked for editing.']);
-                        }
-
-                        $position = $data['position'] ?? null;
-                        if (blank($position)) {
-                            $position = null;
-                        } else {
-                            $position = (int) $position;
-                        }
-
-                        NewProductDraft::query()->whereKey($draft->id)->update(['lifestyle_image_position' => $position]);
-                        $this->record->lifestyle_image_position = $position;
-                    });
-                }),
             Actions\Action::make('pushApprovedDraft')
                 ->label('Push Approved Draft to Shopify')
                 ->icon('heroicon-o-cloud-arrow-up')

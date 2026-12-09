@@ -140,6 +140,11 @@ class Product extends Model
         return $this->hasMany(Image::class)->active();
     }
 
+    public function lifestyleSubmissions(): HasMany
+    {
+        return $this->hasMany(ExternalAgentLifestyleSubmission::class);
+    }
+
     public function scopeActiveStatus(Builder $query): Builder
     {
         return $query->whereRaw('LOWER(TRIM(COALESCE(status, ""))) = ?', ['active']);
