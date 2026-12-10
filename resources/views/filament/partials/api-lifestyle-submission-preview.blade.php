@@ -69,33 +69,41 @@
     "
 >
     <style>
-        .api-lifestyle-preview { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(16rem, 0.85fr); gap: 1.5rem; align-items: start; }
+        .api-lifestyle-modal { width: fit-content !important; max-width: min(68.75rem, calc(100vw - 2rem)) !important; max-height: calc(100dvh - 2rem); overflow: auto; }
+        .api-lifestyle-modal .fi-modal-header { padding-top: 1.25rem; padding-bottom: 0.75rem; }
+        .api-lifestyle-modal .fi-modal-content { padding-top: 0.75rem; padding-bottom: 0.75rem; }
+        .api-lifestyle-modal .fi-modal-footer { padding-top: 0.75rem; padding-bottom: 1rem; }
+        .api-lifestyle-preview { display: grid; grid-template-columns: auto 24rem; column-gap: 1.5rem; align-items: start; }
         .api-lifestyle-preview__stage { min-width: 0; }
-        .api-lifestyle-preview__frame { display: flex; align-items: center; justify-content: center; width: min(100%, calc(68vh * 0.8)); max-width: 100%; aspect-ratio: 4 / 5; margin-inline: auto; padding: 0; overflow: hidden; border: 1px solid #e7e5e4; border-radius: 2px; background: #fff; cursor: zoom-in; }
+        .api-lifestyle-preview__label { margin: 0 0 0.35rem; color: #6b7280; font-size: 0.75rem; font-weight: 500; line-height: 1rem; text-align: center; }
+        .api-lifestyle-preview__frame { display: flex; align-items: center; justify-content: center; width: min(38rem, calc((100dvh - 17rem) * 0.8)); max-width: 100%; aspect-ratio: 4 / 5; margin: 0; padding: 0; overflow: hidden; border: 1px solid #e5e7eb; border-radius: 0.5rem; background: #fff; cursor: zoom-in; }
         .api-lifestyle-preview__frame img { width: 100%; height: 100%; object-fit: cover; object-position: center center; }
         .api-lifestyle-preview__stage.is-full .api-lifestyle-preview__frame img { object-fit: contain; }
         .api-lifestyle-preview [x-cloak], .api-lifestyle-preview__lightbox[x-cloak] { display: none !important; }
-        .api-lifestyle-preview__tools { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-top: 0.75rem; }
-        .api-lifestyle-preview__tools button, .api-lifestyle-preview__lightbox-bar button { appearance: none; border: 1px solid #d6d3d1; border-radius: 0.375rem; background: #fff; color: #1c1917; font: inherit; font-size: 0.875rem; line-height: 1.25rem; padding: 0.4rem 0.7rem; cursor: pointer; }
-        .api-lifestyle-preview__hint { margin: 0.5rem 0 0; color: #57534e; font-size: 0.8125rem; line-height: 1.4; }
-        .api-lifestyle-preview__missing { display: flex; align-items: center; justify-content: center; width: min(100%, calc(68vh * 0.8)); aspect-ratio: 4 / 5; margin-inline: auto; border: 1px solid #e7e5e4; background: #fafaf9; color: #57534e; text-align: center; padding: 1rem; }
-        .api-lifestyle-preview__details { display: grid; gap: 0.85rem; margin: 0; }
-        .api-lifestyle-preview__details div { display: grid; gap: 0.15rem; }
-        .api-lifestyle-preview__details dt { color: #78716c; font-size: 0.75rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
-        .api-lifestyle-preview__details dd { margin: 0; color: #1c1917; font-size: 0.95rem; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+        .api-lifestyle-preview__tools { display: flex; justify-content: center; margin-top: 0.5rem; }
+        .api-lifestyle-preview__tools button, .api-lifestyle-preview__lightbox-bar button { appearance: none; border: 1px solid #d1d5db; border-radius: 0.5rem; background: #fff; color: #374151; font: inherit; font-size: 0.875rem; font-weight: 600; line-height: 1.25rem; padding: 0.375rem 0.75rem; cursor: pointer; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05); }
+        .api-lifestyle-preview__missing { display: flex; align-items: center; justify-content: center; width: min(38rem, calc((100dvh - 17rem) * 0.8)); aspect-ratio: 4 / 5; margin: 0; border: 1px solid #e5e7eb; border-radius: 0.5rem; background: #f9fafb; color: #6b7280; text-align: center; padding: 1rem; }
+        .api-lifestyle-preview__details { display: grid; gap: 0.5rem; margin: 0.15rem 0 0; }
+        .api-lifestyle-preview__details > div { display: grid; gap: 0.05rem; }
+        .api-lifestyle-preview__details > .api-lifestyle-preview__positions { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
+        .api-lifestyle-preview__positions > div { display: grid; gap: 0.05rem; }
+        .api-lifestyle-preview__details dt { color: #6b7280; font-size: 0.75rem; font-weight: 500; line-height: 1rem; }
+        .api-lifestyle-preview__details dd { margin: 0; color: #111827; font-size: 0.875rem; line-height: 1.25rem; white-space: pre-wrap; overflow-wrap: anywhere; }
         .api-lifestyle-preview__lightbox { position: fixed; inset: 0; z-index: 9999; display: flex; flex-direction: column; background: rgba(28, 25, 23, 0.92); }
         .api-lifestyle-preview__lightbox-bar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; justify-content: flex-end; padding: 0.75rem; }
         .api-lifestyle-preview__lightbox-bar span { margin-right: auto; color: #fafaf9; font-size: 0.875rem; }
         .api-lifestyle-preview__lightbox-stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; touch-action: none; }
         .api-lifestyle-preview__lightbox-stage img { max-width: 92vw; max-height: 84vh; width: auto; height: auto; object-fit: contain; transform-origin: center center; user-select: none; -webkit-user-drag: none; }
         @media (max-width: 768px) {
-            .api-lifestyle-preview { grid-template-columns: 1fr; }
-            .api-lifestyle-preview__frame, .api-lifestyle-preview__missing { width: min(100%, calc(62vh * 0.8)); }
+            .api-lifestyle-modal { width: calc(100vw - 2rem) !important; }
+            .api-lifestyle-preview { grid-template-columns: 1fr; row-gap: 0.75rem; }
+            .api-lifestyle-preview__frame, .api-lifestyle-preview__missing { width: min(100%, calc((100dvh - 18rem) * 0.8)); margin-inline: auto; }
         }
     </style>
 
     <div class="api-lifestyle-preview__stage" x-bind:class="{ 'is-full': full }">
         @if ($imageUrl)
+            <p class="api-lifestyle-preview__label" x-text="full ? 'Full image' : 'Storefront preview · 4:5'">Storefront preview · 4:5</p>
             <div
                 class="api-lifestyle-preview__frame"
                 role="button"
@@ -110,7 +118,6 @@
             <div class="api-lifestyle-preview__tools">
                 <button type="button" x-on:click="full = !full" x-text="full ? 'Match storefront framing' : 'Show full image'">Show full image</button>
             </div>
-            <p class="api-lifestyle-preview__hint">The framed preview matches the product gallery: a 4:5 window, centered, without stretching. Full image and full-screen zoom show the whole photograph. Neither one adds it to the gallery.</p>
         @else
             <div class="api-lifestyle-preview__missing">The submitted image is not available to preview.</div>
         @endif
@@ -125,13 +132,15 @@
             <dt>Submission date</dt>
             <dd>{{ $submittedAt }}</dd>
         </div>
-        <div>
-            <dt>Requested position</dt>
-            <dd>{{ $requestedPosition }}</dd>
-        </div>
-        <div>
-            <dt>Actual insertion position</dt>
-            <dd>{{ $insertionPosition }}</dd>
+        <div class="api-lifestyle-preview__positions">
+            <div>
+                <dt>Requested position</dt>
+                <dd>{{ $requestedPosition }}</dd>
+            </div>
+            <div>
+                <dt>Actual insertion position</dt>
+                <dd>{{ $insertionPosition }}</dd>
+            </div>
         </div>
         <div>
             <dt>Alt text</dt>

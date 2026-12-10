@@ -16,6 +16,7 @@ use App\Services\ExternalAgentLifestyleSubmissionService;
 use App\Services\ImageAltTextBackfillService;
 use App\Services\ImageGenerationEvidence;
 use Filament\Notifications\Notification;
+use Filament\Support\Enums\Alignment;
 use Filament\Forms;
 use Filament\Forms\Components\Section;
 use Filament\Forms\Get;
@@ -307,7 +308,13 @@ class ImagesRelationManager extends RelationManager
                     && ProductResource::canEdit($this->getOwnerRecord()))
                 ->modalHeading('API Update')
                 ->modalDescription('Approve this lifestyle image to add it to the gallery. Shopify is not updated by this action.')
-                ->modalWidth('7xl')
+                ->modalWidth('6xl')
+                ->extraModalWindowAttributes([
+                    'class' => 'api-lifestyle-modal',
+                ])
+                ->stickyModalHeader()
+                ->stickyModalFooter()
+                ->modalFooterActionsAlignment(Alignment::End)
                 ->modalContent(fn (): HtmlString => $this->lifestyleSubmissionPreview())
                 ->modalSubmitActionLabel('Add to gallery')
                 ->action(function (ExternalAgentLifestyleSubmissionService $submissions): void {
