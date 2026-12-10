@@ -42,8 +42,8 @@ final class ProductLaunchService
         if ($publicationIds === []) {
             throw new \RuntimeException('Choose at least one Shopify sales channel.');
         }
-        if (array_diff($publicationIds, (array) config('product_launch.publications', [])) !== []) {
-            throw new \InvalidArgumentException('Only configured Shopify publications may be selected.');
+        if (! $this->publicationIdsAreAllowed($publicationIds)) {
+            throw new \InvalidArgumentException('Only Shopify sales channels may be selected.');
         }
 
         $run = ProductLaunchRun::query()->create([
@@ -352,6 +352,48 @@ final class ProductLaunchService
             'detail' => 'Launch cannot use available stock as an on-hand target. Apply an approved inventory correction, refresh, then retry launch.'];
     }
 
+    /**
+     * Sales channels offered in the launch confirmation, keyed by publication id.
+     *
+     * @return array<string, string>
+     */
+    public function salesChannelOptions(): array
+    {
+        $cached = Cache::get('product-launch.sales-channels');
+        if (is_array($cached) && $cached !== []) {
+            return $cached;
+        }
+
+        try {
+            $channels = $this->shopify->salesChannels();
+        } catch (\Throwable $exception) {
+            report($exception);
+
+            return [];
+        }
+
+        if ($channels !== []) {
+            Cache::put('product-launch.sales-channels', $channels, now()->addMinutes(5));
+        }
+
+        return $channels;
+    }
+
+    /** @param array<int, string> $publicationIds */
+    private function publicationIdsAreAllowed(array $publicationIds): bool
+    {
+        $configured = array_values(array_filter(array_map(
+            fn (mixed $id): string => trim((string) $id),
+            (array) config('product_launch.publications', []),
+        )));
+        $unknown = array_values(array_diff($publicationIds, $configured));
+        if ($unknown === []) {
+            return true;
+        }
+
+        return array_diff($unknown, array_keys($this->salesChannelOptions())) === [];
+    }
+
     private function authorizeActor(?int $userId): void
     {
         $actor = $userId === null ? null : User::query()->find($userId);
@@ -366,8 +408,8 @@ final class ProductLaunchService
             throw new \RuntimeException('Product launch is disabled; queued work cannot publish.');
         }
         $this->authorizeActor($run->user_id);
-        if (array_diff((array) $run->publication_ids, (array) config('product_launch.publications', [])) !== []) {
-            throw new \RuntimeException('Selected publication is no longer configured.');
+        if (! $this->publicationIdsAreAllowed(array_values(array_filter((array) $run->publication_ids)))) {
+            throw new \RuntimeException('Selected publication is no longer a Shopify sales channel.');
         }
     }
 

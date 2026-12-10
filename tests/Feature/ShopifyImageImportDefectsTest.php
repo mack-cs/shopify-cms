@@ -1,9 +1,12 @@
 <?php
 
+use App\Enums\PermissionEnum;
+use App\Filament\Pages\ImportShopifyProductImages;
 use App\Jobs\ImportShopifyProductImagesJob;
 use App\Services\ComponentStackPropagation;
 use App\Jobs\RebuildShopifyStackImagesJob;
 use App\Models\Image;
+use App\Models\User;
 use App\Models\NewProductDraft;
 use App\Models\ShopifyImageImportBatch;
 use App\Models\ShopifyImageImportItem;
@@ -16,6 +19,7 @@ use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use Spatie\Permission\Models\Permission;
 
 require_once __DIR__.'/../Support/shopify-image-import.php';
 
@@ -546,6 +550,27 @@ it('queues a dependent stack rebuild with Shopify propagation disabled', functio
 
     expect($manual->fresh()->status)->toBe(ShopifyImageImportBatch::STATUS_COMPLETED)
         ->and(config('images.component_stack_local_rebuild'))->toBeFalse();
+});
+
+it('queues a full rebuild for one selected draft stack', function (): void {
+    $user = User::factory()->create();
+    Permission::findOrCreate(PermissionEnum::ShopifyImageImportAccess->value, 'web');
+    $user->givePermissionTo(PermissionEnum::ShopifyImageImportAccess->value);
+    $this->actingAs($user);
+    Bus::fake([RebuildShopifyStackImagesJob::class]);
+    $draft = createImageImportProduct('DRAFTSTACK', ['status' => 'draft', 'is_bundle' => true, 'type' => 'Bundle', 'tags' => 'stacks']);
+    $other = createImageImportProduct('OTHERSTACK', ['is_bundle' => true, 'type' => 'Bundle', 'tags' => 'stacks']);
+
+    $page = new ImportShopifyProductImages;
+    $page->runStackComponentRebuild(app(ShopifyImageImportService::class), [
+        'mode' => 'rebuild',
+        'stack_ids' => [$draft->id],
+    ]);
+
+    Bus::assertDispatched(RebuildShopifyStackImagesJob::class, function (RebuildShopifyStackImagesJob $job) use ($draft, $other): bool {
+        return $job->stackProductIds === [$draft->id]
+            && ! in_array($other->id, $job->stackProductIds, true);
+    });
 });
 
 it('leaves the other gallery position urls unchanged when a later position is imported', function (): void {

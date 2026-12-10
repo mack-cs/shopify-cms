@@ -155,6 +155,27 @@ it('does not convert available stock into an implicit on-hand correction', funct
         ->and($run->items()->first()->outcome)->toBe(ProductLaunchItem::OUTCOME_BLOCKED);
 });
 
+it('publishes one launch to every selected sales channel', function (): void {
+    $product = launchProduct('draft', tracked: true, onHand: 5, quantity: 5, handle: 'all-channels');
+    approveLaunchProduct($product);
+    $writes = 0;
+    $activated = false;
+    $published = [];
+    bindLaunchClients($writes, $activated, liveOnHand: 5, published: $published);
+
+    $channels = [
+        'gid://shopify/Publication/1',
+        'gid://shopify/Publication/2',
+        'gid://shopify/Publication/3',
+        'gid://shopify/Publication/4',
+    ];
+    $run = app(ProductLaunchService::class)->queue(collect([$product]), $channels, launchActor()->id);
+
+    expect($run->fresh()->status)->toBe(ProductLaunchRun::STATUS_COMPLETED)
+        ->and($published)->toBe($channels)
+        ->and($run->items()->first()->confirmed_publication_ids)->toBe($channels);
+});
+
 it('checks the launch kill switch when queued work executes', function () {
     Bus::fake();
     $product = launchProduct('draft', tracked: false);
@@ -211,7 +232,7 @@ function approveLaunchProduct(Product $product): void
     }
 }
 
-function bindLaunchClients(int &$writes, bool &$activated, int $liveOnHand = 0, bool $publicationConfirmed = true): void
+function bindLaunchClients(int &$writes, bool &$activated, int $liveOnHand = 0, bool $publicationConfirmed = true, ?array &$published = null): void
 {
     $inventory = Mockery::mock(ShopifyInventoryAdjustmentService::class);
     $inventory->shouldReceive('currentQuantities')->zeroOrMoreTimes()->andReturnUsing(
@@ -228,7 +249,15 @@ function bindLaunchClients(int &$writes, bool &$activated, int $liveOnHand = 0, 
     });
     $gateway = Mockery::mock(ShopifyGraphqlGateway::class);
     $gateway->shouldReceive('graphql')->zeroOrMoreTimes()->andReturnUsing(
-        function (string $query) use (&$activated, $publicationConfirmed): array {
+        function (string $query, array $variables = []) use (&$activated, $publicationConfirmed, &$published): array {
+            if (str_contains($query, 'LaunchSalesChannels')) {
+                return ['publications' => ['nodes' => [
+                    ['id' => 'gid://shopify/Publication/1', 'name' => 'Online Store', 'catalog' => ['apps' => ['nodes' => [['title' => 'Online Store']]]]],
+                    ['id' => 'gid://shopify/Publication/2', 'name' => 'Point of Sale', 'catalog' => ['apps' => ['nodes' => [['title' => 'Point of Sale']]]]],
+                    ['id' => 'gid://shopify/Publication/3', 'name' => 'Facebook & Instagram', 'catalog' => ['apps' => ['nodes' => [['title' => 'Facebook & Instagram']]]]],
+                    ['id' => 'gid://shopify/Publication/4', 'name' => 'Google & YouTube', 'catalog' => ['apps' => ['nodes' => [['title' => 'Google & YouTube']]]]],
+                ], 'pageInfo' => ['hasNextPage' => false, 'endCursor' => null]]];
+            }
             if (str_contains($query, 'LaunchProductState')) {
                 return ['product' => [
                     'status' => $activated ? 'ACTIVE' : 'DRAFT',
@@ -244,6 +273,10 @@ function bindLaunchClients(int &$writes, bool &$activated, int $liveOnHand = 0, 
                 return ['productUpdate' => ['product' => ['status' => 'ACTIVE'], 'userErrors' => []]];
             }
             if (str_contains($query, 'LaunchPublishProduct')) {
+                if (is_array($published)) {
+                    $published = array_column((array) ($variables['input'] ?? []), 'publicationId');
+                }
+
                 return ['publishablePublish' => ['userErrors' => []]];
             }
             if (str_contains($query, 'LaunchConfirmPublication')) {

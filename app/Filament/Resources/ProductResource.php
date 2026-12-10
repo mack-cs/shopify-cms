@@ -2325,9 +2325,10 @@ class ProductResource extends Resource
                                 : CheckboxList::make('publication_ids')
                                     ->label('Sales channels')
                                     ->options($publications)
+                                    ->default(array_keys($publications))
                                     ->required()
                                     ->columns(1)
-                                    ->helperText('ACTIVE status and publication are confirmed separately. A product is not reported as launched until Shopify confirms both.'),
+                                    ->helperText('All sales channels are selected. One launch publishes every selected product to each channel. ACTIVE status and publication are confirmed separately.'),
                         ];
                     })
                     ->action(function (Collection $records, array $data) {
@@ -3356,16 +3357,22 @@ class ProductResource extends Resource
             .'<th style="text-align:left;padding:6px;">Proposed inventory</th>'
             .'<th style="text-align:left;padding:6px;">Validation</th>'
             .'</tr></thead><tbody>'.$rows.'</tbody></table>'
-            .'<p style="margin-top:8px;color:#6b7280;">Sales channels are the ones selected below. Shopify inventory is compared again before any stock is written. Blocked products are skipped and the others continue.</p></div>';
+            .'<p style="margin-top:8px;color:#6b7280;">Every sales channel is selected below. Launch publishes each product to all of them. Shopify inventory is compared again before any stock is written. Blocked products are skipped and the others continue.</p></div>';
     }
 
     /** @return array<string, string> */
     private static function launchPublicationOptions(): array
     {
         $options = [];
+        try {
+            $options = app(\App\Services\Shopify\ProductLaunchService::class)->salesChannelOptions();
+        } catch (\Throwable) {
+            $options = [];
+        }
+
         foreach ((array) config('product_launch.publications', []) as $id) {
             $id = trim((string) $id);
-            if ($id !== '') {
+            if ($id !== '' && ! array_key_exists($id, $options)) {
                 $options[$id] = $id;
             }
         }

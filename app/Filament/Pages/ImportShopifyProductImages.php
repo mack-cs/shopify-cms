@@ -20,7 +20,6 @@ use Filament\Forms\Components\Toggle;
 use Filament\Forms\Concerns\InteractsWithForms;
 use Filament\Forms\Contracts\HasForms;
 use Filament\Forms\Form;
-use Filament\Forms\Get;
 use Filament\Notifications\Notification;
 use Filament\Pages\Page;
 use Illuminate\Support\Facades\Auth;
@@ -102,18 +101,15 @@ class ImportShopifyProductImages extends Page implements HasForms
                                 ->color('gray')
                                 ->requiresConfirmation()
                                 ->modalHeading('Stack image maintenance')
-                                ->modalDescription('Source links only preserves photographs, alt text, prices and inventory. The full rebuild option replaces component image rows and recalculates compare-at prices for all linked stacks.')
+                                ->modalDescription('Source links only preserves photographs, alt text, prices and inventory. The full rebuild replaces component image rows and recalculates compare-at prices for the stacks you select. Draft stacks are included.')
                                 ->form([
                                     Select::make('mode')->label('Operation')->options([
                                         'source_links' => 'Repair source links only — selected stacks',
-                                        'rebuild' => 'Full image and compare-at rebuild — all linked stacks',
+                                        'rebuild' => 'Full image and compare-at rebuild — selected stacks',
                                     ])->default('source_links')->required()->live(),
                                     Select::make('stack_ids')->label('Stacks')->multiple()->searchable()
-                                        ->visible(fn (Get $get): bool => $get('mode') === 'source_links')
-                                        ->required(fn (Get $get): bool => $get('mode') === 'source_links')
-                                        ->options(fn (): array => Product::query()->activeStatus()->orderBy('title')->get()
-                                            ->filter(fn (Product $product): bool => $product->isStackProduct())
-                                            ->mapWithKeys(fn (Product $product): array => [$product->id => $product->title.' (#'.$product->id.')'])->all()),
+                                        ->required()
+                                        ->options(fn (): array => self::stackMaintenanceOptions()),
                                 ])
                                 ->action(function (array $data, ShopifyImageImportService $service): void {
                                     $this->runStackComponentRebuild($service, $data);
@@ -247,12 +243,17 @@ class ImportShopifyProductImages extends Page implements HasForms
             return;
         }
 
-        $stackProductIds = $service->stackProductIdsForAllLinkedComponents();
+        $requested = array_values(array_unique(array_filter(array_map('intval', (array) ($options['stack_ids'] ?? [])))));
+        $stackProductIds = Product::query()->whereIn('id', $requested)->orderBy('title')->get()
+            ->filter(fn (Product $product): bool => $product->isStackProduct())
+            ->map(fn (Product $product): int => (int) $product->id)
+            ->values()
+            ->all();
         if ($stackProductIds === []) {
             AdminNotification::send(
                 Notification::make()
                     ->title('No stack component images queued')
-                    ->body('No stacks with linked components were found.')
+                    ->body('Select a draft or active stack. The rebuild runs only for the stacks you choose.')
                     ->warning()
             );
 
@@ -323,6 +324,20 @@ class ImportShopifyProductImages extends Page implements HasForms
 </ol>
 <pre style="margin-top:12px;overflow-x:auto;border-radius:6px;background:#f9fafb;padding:12px;font-size:12px;line-height:1.5;">{$example}</pre>
 HTML);
+    }
+
+    /** @return array<int, string> */
+    private static function stackMaintenanceOptions(): array
+    {
+        return Product::query()
+            ->recognizedStacks()
+            ->whereRaw('LOWER(TRIM(COALESCE(status, ""))) in (?, ?)', ['active', 'draft'])
+            ->orderBy('title')
+            ->get()
+            ->mapWithKeys(fn (Product $product): array => [
+                $product->id => $product->title.' (#'.$product->id.', '.strtolower(trim((string) $product->status)).')',
+            ])
+            ->all();
     }
 
     private function repairSelectedSourceLinks(array $stackIds): void

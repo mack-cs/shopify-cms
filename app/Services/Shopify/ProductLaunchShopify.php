@@ -62,6 +62,56 @@ GRAPHQL, ['input' => ['id' => $this->productGid($product), 'status' => 'ACTIVE']
         return $status;
     }
 
+    /**
+     * Every app sales channel, keyed by publication id.
+     *
+     * @return array<string, string>
+     */
+    public function salesChannels(): array
+    {
+        $channels = [];
+        $after = null;
+        do {
+            $data = $this->client->graphql(<<<'GRAPHQL'
+query LaunchSalesChannels($after: String) {
+  publications(first: 50, after: $after, catalogType: APP) {
+    nodes {
+      id
+      name
+      catalog {
+        ... on AppCatalog {
+          apps(first: 1) { nodes { title } }
+        }
+      }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+GRAPHQL, ['after' => $after]);
+            foreach ((array) data_get($data, 'publications.nodes', []) as $node) {
+                if (! is_array($node)) {
+                    continue;
+                }
+                $id = trim((string) ($node['id'] ?? ''));
+                if ($id === '') {
+                    continue;
+                }
+                $label = trim((string) data_get($node, 'catalog.apps.nodes.0.title'));
+                if ($label === '') {
+                    $label = trim((string) ($node['name'] ?? ''));
+                }
+                $channels[$id] = $label !== '' ? $label : $id;
+            }
+            $page = data_get($data, 'publications.pageInfo', []);
+            $after = ! empty($page['hasNextPage']) ? trim((string) ($page['endCursor'] ?? '')) : null;
+            if ($after === '') {
+                $after = null;
+            }
+        } while ($after !== null);
+
+        return $channels;
+    }
+
     /** @param array<int, string> $publicationIds */
     public function publish(Product $product, array $publicationIds): void
     {
