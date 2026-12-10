@@ -101,7 +101,7 @@ class ImportShopifyProductImages extends Page implements HasForms
                                 ->color('gray')
                                 ->requiresConfirmation()
                                 ->modalHeading('Stack image maintenance')
-                                ->modalDescription('Source links only preserves photographs, alt text, prices and inventory. The full rebuild replaces component image rows and recalculates compare-at prices for the stacks you select. Draft stacks are included.')
+                                ->modalDescription('Source links keep photographs that are already on the stack. A component photograph that is not on the stack yet is copied into the stack gallery and is not uploaded to Shopify. The full rebuild also recalculates compare-at prices. Draft stacks are included.')
                                 ->form([
                                     Select::make('mode')->label('Operation')->options([
                                         'source_links' => 'Repair source links only — selected stacks',
@@ -356,7 +356,10 @@ HTML);
         try {
             $result = app(StackImageSourceRepairService::class)->review($stackIds, true);
             $blocked = collect($result['stacks'])->filter(fn (array $stack): bool => $stack['blocked'] !== []);
-            $messages = $blocked->map(fn (array $stack): string => '#'.$stack['product_id'].': '.implode(' ', $stack['blocked']))->implode("\n");
+            $copied = collect($result['stacks'])->filter(fn (array $stack): bool => ($stack['mode'] ?? '') === 'rebuild' && ($stack['applied'] ?? false) === true);
+            $messages = $blocked->map(fn (array $stack): string => '#'.$stack['product_id'].': '.implode(' ', $stack['blocked']))
+                ->merge($copied->map(fn (array $stack): string => '#'.$stack['product_id'].': '.($stack['rebuild_message'] ?? 'Component photographs were copied into the stack gallery.')))
+                ->implode("\n");
             $batch->update([
                 'status' => ShopifyImageImportBatch::STATUS_COMPLETED,
                 'updated_count' => count($result['stacks']) - $blocked->count(),

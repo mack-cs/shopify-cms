@@ -9,8 +9,9 @@ use App\Models\Variant;
 use Illuminate\Support\Facades\DB;
 
 /**
- * Links existing stack photographs to component images.
- * It does not create images, reorder them, upload photographs, or change prices.
+ * Links a stack photograph to its component when the same file is already on the stack.
+ * When the stack has no copy of a component photograph, the local gallery rebuild copies
+ * that photograph. It does not upload the file to Shopify or change prices.
  */
 final class StackImageSourceRepairService
 {
@@ -35,7 +36,9 @@ final class StackImageSourceRepairService
                 'unmatched_stack_image_ids' => [],
                 'applied' => false,
             ];
-            if ($apply && $plan['blocked'] === [] && $stack instanceof Product) {
+            if ($apply && $plan['blocked'] === [] && $stack instanceof Product && $plan['mode'] === 'rebuild') {
+                $plan = $this->copyMissingPhotographs($stack, $plan);
+            } elseif ($apply && $plan['blocked'] === [] && $stack instanceof Product) {
                 $plan = $this->commit($stack, $plan);
             }
             $stacks[] = $plan;
@@ -56,6 +59,7 @@ final class StackImageSourceRepairService
             'mode' => 'blocked',
             'blocked' => [],
             'links' => [],
+            'missing_component_skus' => [],
             'unmatched_stack_image_ids' => [],
             'applied' => false,
         ];
@@ -83,6 +87,7 @@ final class StackImageSourceRepairService
             ->get();
         $claimed = [];
         $links = [];
+        $missing = [];
         foreach ($componentIds as $componentId) {
             $component = Product::query()->find($componentId);
             if (! $component instanceof Product) {
@@ -95,10 +100,12 @@ final class StackImageSourceRepairService
                 continue;
             }
             $matches = $stackImages->filter(fn (Image $image): bool => $this->samePhotograph($componentImage, $image))->values();
+            if ($matches->isEmpty()) {
+                $missing[] = $this->sku($component);
+                continue;
+            }
             if ($matches->count() !== 1) {
-                $base['blocked'][] = $matches->isEmpty()
-                    ? $this->sku($component).' has no existing stack photograph with the same Shopify file. Uploading a replacement would be a separate approval.'
-                    : $this->sku($component).' matches more than one stack photograph.';
+                $base['blocked'][] = $this->sku($component).' matches more than one stack photograph.';
                 continue;
             }
             $match = $matches->first();
@@ -122,11 +129,41 @@ final class StackImageSourceRepairService
             return $base;
         }
 
+        if ($missing !== []) {
+            $base['mode'] = 'rebuild';
+            $base['missing_component_skus'] = $missing;
+
+            return $base;
+        }
+
         $base['mode'] = 'metadata';
         $base['links'] = $links;
         $base['unmatched_stack_image_ids'] = $stackImages->pluck('id')->reject(fn ($id): bool => isset($claimed[(int) $id]))->values()->all();
 
         return $base;
+    }
+
+    /**
+     * @param array<string, mixed> $plan
+     * @return array<string, mixed>
+     */
+    private function copyMissingPhotographs(Product $stack, array $plan): array
+    {
+        $priceBefore = $this->priceSnapshot($stack);
+        $result = app(ComponentStackPropagation::class)->stageStack($stack);
+        $stack->refresh();
+        if ($priceBefore !== $this->priceSnapshot($stack)) {
+            throw new \RuntimeException('Stack repair changed variant prices.');
+        }
+        $message = (string) ($result['message'] ?? '');
+        $plan['rebuild_message'] = $message;
+        $plan['applied'] = (bool) ($result['rebuilt'] ?? false);
+        if (! $plan['applied']) {
+            $plan['mode'] = 'blocked';
+            $plan['blocked'][] = $message !== '' ? $message : 'The component photographs were not copied.';
+        }
+
+        return $plan;
     }
 
     /**

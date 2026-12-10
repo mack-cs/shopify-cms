@@ -1494,6 +1494,28 @@ it('removes an inherited stack image without changing the component or another s
         ->and($http->deletedIds)->not->toContain($secondMediaId);
 });
 
+it('copies component photographs onto a stack that has none during a source check', function () {
+    [$first, $firstImage] = propagationComponent('LA0551', 'la0551-bytes', 'gid://shopify/MediaImage/551', false);
+    [$second, $secondImage] = propagationComponent('LA0506', 'la0506-bytes', 'gid://shopify/MediaImage/506', false);
+    Storage::disk('public')->put($firstImage->imageAsset->storage_path, 'la0551-bytes');
+    Storage::disk('public')->put($secondImage->imageAsset->storage_path, 'la0506-bytes');
+    $stack = propagationStack('EBBM02', [$first->id, $second->id]);
+    $stack->variants()->update(['price' => '40.00', 'compare_at_price' => '80.00']);
+
+    $result = app(\App\Services\StackImageSourceRepairService::class)->review([$stack->id], true);
+    $copies = Image::query()->where('product_id', $stack->id)->where('ownership', ImageOwnership::COMPONENT_INHERITED)->active()->orderBy('position')->get();
+
+    expect($result['stacks'][0]['blocked'])->toBe([])
+        ->and($result['stacks'][0]['applied'])->toBeTrue()
+        ->and($copies)->toHaveCount(2)
+        ->and($copies->pluck('source_image_id')->all())->toContain($firstImage->id)
+        ->and($stack->fresh()->variants()->first()->price)->toEqual('40.00')
+        ->and($stack->fresh()->variants()->first()->compare_at_price)->toEqual('80.00');
+
+    app(\App\Services\StackImageSourceRepairService::class)->review([$stack->id], true);
+    expect(Image::query()->where('product_id', $stack->id)->where('ownership', ImageOwnership::COMPONENT_INHERITED)->active()->count())->toBe(2);
+});
+
 it('rebuilds an empty stack from a component photograph that is not at position 1', function () {
     [$component, $image] = propagationComponent('LATER', 'later-bytes', null, false);
     Image::withoutEvents(fn () => $image->forceFill(['position' => 3])->save());
