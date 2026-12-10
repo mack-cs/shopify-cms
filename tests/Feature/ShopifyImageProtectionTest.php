@@ -216,6 +216,88 @@ it('does not mark a locally dirty variant as conflicted when its barcode and the
     expect($variant->fresh()->sync_state)->toBe(Variant::SYNC_STATE_LOCAL_UPDATED);
 });
 
+it('does not flag a conflict when shopify fills blank variant options', function (): void {
+    $import = createShopifyImport();
+    $product = Product::withoutEvents(fn (): Product => Product::create([
+        'import_id' => $import->id,
+        'handle' => 'variant-blank-options',
+        'title' => 'Variant Blank Options',
+        'product_category' => 'Apparel & Accessories > Jewelry > Bracelets',
+        'type' => 'Bracelets',
+    ]));
+
+    $variant = Variant::withoutEvents(fn (): Variant => Variant::create([
+        'product_id' => $product->id,
+        'shopify_id' => 'gid://shopify/ProductVariant/5004',
+        'sync_state' => Variant::SYNC_STATE_CONFLICT,
+        'local_dirty' => true,
+        'sku' => 'LRB0154TESTV128',
+        'barcode' => null,
+        'price' => '800.00',
+        'option1_name' => null,
+        'option1_value' => null,
+        'position' => 1,
+    ]));
+
+    createPrimaryShopifyRow($import, 'variant-blank-options', 1);
+    createVariantShopifyRow($import, 'variant-blank-options', 2, [
+        HeaderStore::INTERNAL_VARIANT_SHOPIFY_ID => 'gid://shopify/ProductVariant/5004',
+        HeaderStore::VARIANT_SKU => 'LRB0154TESTV128',
+        HeaderStore::VARIANT_BARCODE => '',
+        HeaderStore::VARIANT_PRICE => '800.00',
+        HeaderStore::OPTION1_NAME => 'Title',
+        HeaderStore::OPTION1_VALUE => 'Default Title',
+    ]);
+
+    app(Normalizer::class)->buildNormalizedTables($import);
+
+    $variant->refresh();
+
+    expect($variant->sync_state)->toBe(Variant::SYNC_STATE_LOCAL_UPDATED)
+        ->and($variant->option1_name)->toBe('Title')
+        ->and($variant->option1_value)->toBe('Default Title')
+        ->and($variant->barcode)->toBeNull();
+});
+
+it('still marks a conflict when a populated local option differs from shopify', function (): void {
+    $import = createShopifyImport();
+    $product = Product::withoutEvents(fn (): Product => Product::create([
+        'import_id' => $import->id,
+        'handle' => 'variant-option-conflict',
+        'title' => 'Variant Option Conflict',
+        'product_category' => 'Apparel & Accessories > Jewelry > Bracelets',
+        'type' => 'Bracelets',
+    ]));
+
+    $variant = Variant::withoutEvents(fn (): Variant => Variant::create([
+        'product_id' => $product->id,
+        'shopify_id' => 'gid://shopify/ProductVariant/5005',
+        'sync_state' => Variant::SYNC_STATE_LOCAL_UPDATED,
+        'local_dirty' => true,
+        'sku' => 'SKU-5005',
+        'barcode' => 'SKU-5005',
+        'price' => '19.90',
+        'option1_name' => 'Size',
+        'option1_value' => 'Small',
+        'position' => 1,
+    ]));
+
+    createPrimaryShopifyRow($import, 'variant-option-conflict', 1);
+    createVariantShopifyRow($import, 'variant-option-conflict', 2, [
+        HeaderStore::INTERNAL_VARIANT_SHOPIFY_ID => 'gid://shopify/ProductVariant/5005',
+        HeaderStore::VARIANT_SKU => 'SKU-5005',
+        HeaderStore::VARIANT_BARCODE => 'SKU-5005',
+        HeaderStore::VARIANT_PRICE => '19.90',
+        HeaderStore::OPTION1_NAME => 'Title',
+        HeaderStore::OPTION1_VALUE => 'Default Title',
+    ]);
+
+    app(Normalizer::class)->buildNormalizedTables($import);
+
+    expect($variant->fresh()->sync_state)->toBe(Variant::SYNC_STATE_CONFLICT)
+        ->and($variant->fresh()->option1_name)->toBe('Size');
+});
+
 it('still marks locally dirty variants as conflicted when imported money values differ', function (): void {
     $import = createShopifyImport();
     $product = Product::withoutEvents(fn (): Product => Product::create([

@@ -463,6 +463,12 @@ final class Normalizer
                     'last_shopify_seen_at' => $syncedAt,
                 ];
 
+                foreach ($payload as $key => $value) {
+                    if ($this->blankLocalVariantFieldCanAcceptShopifyValue($variant, $key, $value, $payload)) {
+                        $updates[$key] = $value;
+                    }
+                }
+
                 if ($variant->sync_state !== Variant::SYNC_STATE_LOCAL_DELETED) {
                     if ($this->variantPayloadDiffers($variant, $payload)) {
                         $updates['sync_state'] = Variant::SYNC_STATE_CONFLICT;
@@ -631,14 +637,8 @@ final class Normalizer
                 continue;
             }
 
-            // Shopify permits a blank barcode, while outbound sync intentionally
-            // aligns a populated barcode with the SKU. Do not turn that default
-            // into a conflict when the local variant has no barcode of its own.
-            if (
-                $key === 'barcode'
-                && $this->normalizeComparableValue($variant->barcode) === null
-                && $this->normalizeComparableValue($value) === $this->normalizeComparableValue($payload['sku'] ?? null)
-            ) {
+            // A blank local field is not a local edit. Shopify filling it is not a conflict.
+            if ($this->normalizeVariantComparableValue($key, $variant->getAttribute($key)) === null) {
                 continue;
             }
 
@@ -648,6 +648,31 @@ final class Normalizer
         }
 
         return false;
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     */
+    private function blankLocalVariantFieldCanAcceptShopifyValue(Variant $variant, string $key, mixed $value, array $payload): bool
+    {
+        if ($key === 'product_id') {
+            return false;
+        }
+
+        if ($this->normalizeVariantComparableValue($key, $variant->getAttribute($key)) !== null) {
+            return false;
+        }
+
+        if ($this->normalizeVariantComparableValue($key, $value) === null) {
+            return false;
+        }
+
+        // Outbound sync uses the SKU when Shopify has no barcode. That fallback
+        // is already in the payload, so do not store it as a received barcode.
+        return ! (
+            $key === 'barcode'
+            && $this->normalizeComparableValue($value) === $this->normalizeComparableValue($payload['sku'] ?? null)
+        );
     }
 
     /**

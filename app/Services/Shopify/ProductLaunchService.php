@@ -2,6 +2,7 @@
 
 namespace App\Services\Shopify;
 
+use App\Enums\PermissionEnum;
 use App\Jobs\LaunchProductsOnShopifyJob;
 use App\Models\ChangeLog;
 use App\Models\InventoryAdjustmentRequest;
@@ -354,7 +355,7 @@ final class ProductLaunchService
     private function authorizeActor(?int $userId): void
     {
         $actor = $userId === null ? null : User::query()->find($userId);
-        if (! $actor?->can('ShopifyPushProducts')) {
+        if (! $actor?->can(PermissionEnum::ShopifyPushProducts->value)) {
             throw new AuthorizationException('Shopify product permission is required to launch products.');
         }
     }

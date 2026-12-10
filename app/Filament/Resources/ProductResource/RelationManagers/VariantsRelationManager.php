@@ -146,12 +146,13 @@ class VariantsRelationManager extends RelationManager
                 ->searchable(),
             Tables\Columns\TextColumn::make('sync_state')
                 ->label('Sync State')
-                ->badge(),
+                ->badge()
+                ->formatStateUsing(fn (Variant $record): string => $this->displayedVariantSyncState($record)),
             Tables\Columns\TextColumn::make('variant_conflict_details')
                 ->label('Conflict Details')
                 ->state(fn (Variant $record): string => $this->variantConflictSummary($record))
                 ->wrap()
-                ->color(fn (Variant $record): string => $record->sync_state === Variant::SYNC_STATE_CONFLICT ? 'warning' : 'gray')
+                ->color(fn (Variant $record): string => $this->variantHasActionableConflict($record) ? 'warning' : 'gray')
                 ->tooltip(fn (Variant $record): string => $this->variantConflictSummary($record))
                 ->toggleable(),
             Tables\Columns\IconColumn::make('local_dirty')
@@ -196,7 +197,7 @@ class VariantsRelationManager extends RelationManager
                 ->requiresConfirmation()
                 ->modalHeading('Use Shopify variant values?')
                 ->modalContent(fn (Variant $record): HtmlString => $this->variantConflictModalHtml($record))
-                ->visible(fn (Variant $record): bool => $record->sync_state === Variant::SYNC_STATE_CONFLICT
+                ->visible(fn (Variant $record): bool => $this->variantHasActionableConflict($record)
                     && $this->importedVariantRowForRecord($record) instanceof ShopifyRow)
                 ->action(function (Variant $record): void {
                     $row = $this->importedVariantRowForRecord($record);
@@ -226,7 +227,7 @@ class VariantsRelationManager extends RelationManager
                 ->requiresConfirmation()
                 ->modalHeading('Keep local variant values?')
                 ->modalContent(fn (Variant $record): HtmlString => $this->variantConflictModalHtml($record))
-                ->visible(fn (Variant $record): bool => $record->sync_state === Variant::SYNC_STATE_CONFLICT)
+                ->visible(fn (Variant $record): bool => $this->variantHasActionableConflict($record))
                 ->action(function (Variant $record): void {
                     $this->keepLocalVariantValues($record);
 
@@ -254,6 +255,29 @@ class VariantsRelationManager extends RelationManager
         ])->modifyQueryUsing(fn ($query) => $query->with('image'));
     }
 
+    private function displayedVariantSyncState(Variant $variant): string
+    {
+        if ($variant->sync_state === Variant::SYNC_STATE_CONFLICT && ! $this->variantHasActionableConflict($variant)) {
+            return Variant::SYNC_STATE_LOCAL_UPDATED;
+        }
+
+        return (string) $variant->sync_state;
+    }
+
+    private function variantHasActionableConflict(Variant $variant): bool
+    {
+        if ($variant->sync_state !== Variant::SYNC_STATE_CONFLICT) {
+            return false;
+        }
+
+        $row = $this->importedVariantRowForRecord($variant);
+        if (! $row instanceof ShopifyRow) {
+            return true;
+        }
+
+        return $this->variantConflictDifferences($variant, $row) !== [];
+    }
+
     private function variantConflictSummary(Variant $variant): string
     {
         if ($variant->sync_state !== Variant::SYNC_STATE_CONFLICT) {
@@ -267,7 +291,7 @@ class VariantsRelationManager extends RelationManager
 
         $differences = $this->variantConflictDifferences($variant, $row);
         if ($differences === []) {
-            return 'Conflict state is set, but the displayed fields match the latest imported Shopify row.';
+            return '';
         }
 
         return implode('; ', array_map(
@@ -341,7 +365,7 @@ class VariantsRelationManager extends RelationManager
             $local = $this->normalizeVariantConflictValue($type, $field['local']);
             $shopify = $this->normalizeVariantConflictValue($type, $field['shopify']);
 
-            if ($local === $shopify) {
+            if ($local === null || $local === $shopify) {
                 continue;
             }
 

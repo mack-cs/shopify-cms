@@ -137,9 +137,9 @@ it('reports a failed launch when Shopify does not confirm publication', function
 
 function launchActor(): User
 {
-    Permission::findOrCreate('ShopifyPushProducts', 'web');
+    Permission::findOrCreate('shopify.push_products', 'web');
     $user = User::factory()->create();
-    $user->givePermissionTo('ShopifyPushProducts');
+    $user->givePermissionTo('shopify.push_products');
 
     return $user;
 }
