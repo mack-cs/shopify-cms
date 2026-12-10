@@ -12,7 +12,7 @@ class StyleProfile extends Model
 {
     public const SEO_TITLE_RECOMMENDED_MIN = 50;
     public const SEO_TITLE_RECOMMENDED_MAX = 60;
-    public const SEO_DESCRIPTION_RECOMMENDED_MIN = 150;
+    public const SEO_DESCRIPTION_RECOMMENDED_MIN = 120;
     public const SEO_DESCRIPTION_RECOMMENDED_MAX = 160;
 
     protected $fillable = [

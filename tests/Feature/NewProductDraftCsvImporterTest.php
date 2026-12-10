@@ -1006,7 +1006,7 @@ it('imports other fields while rejecting incorrectly sized seo values', function
         ->and($result['invalid_seo_rows'])->toBe(1)
         ->and($result['seo_corrections'])->toHaveCount(2)
         ->and($result['seo_corrections'][0])->toContain('Row 2 (SEO-001)', 'SEO title is 19 characters', 'required 20-60')
-        ->and($result['seo_corrections'][1])->toContain('SEO description is 161 characters', 'required 150-160')
+        ->and($result['seo_corrections'][1])->toContain('SEO description is 161 characters', 'required 120-160')
         ->and($draft->fresh()->variant_price)->toBe('175.00')
         ->and($profile->draft_seo_title)->toBe($existingTitle)
         ->and($profile->draft_seo_description)->toBe($existingDescription);

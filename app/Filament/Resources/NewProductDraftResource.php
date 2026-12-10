@@ -8172,7 +8172,7 @@ class NewProductDraftResource extends Resource
                 ->columnSpanFull(),
 
             Forms\Components\Textarea::make('draft_seo_description')
-                ->label('SEO Description (150-160 chars)')
+                ->label('SEO Description (120-160 chars)')
                 ->default(fn (): ?string => self::defaultSeoDraftFieldValue($ownerRecord, 'draft_seo_description'))
                 ->live(onBlur: true)
                 ->disabled(self::draftAttributeHasShopifyConflict($ownerRecord, 'seo_description'))
