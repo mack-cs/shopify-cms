@@ -123,6 +123,7 @@ final class ExternalAgentLifestyleSubmissionService
                 'shopify_alt_pending' => false,
             ]);
             $image->load('imageAsset');
+            $this->assignVersionedFilename($product, $image);
             $this->evidence->designate(
                 $image,
                 'lifestyle',
@@ -389,6 +390,21 @@ final class ExternalAgentLifestyleSubmissionService
         }
 
         throw ValidationException::withMessages($blockers);
+    }
+
+    private function assignVersionedFilename(Product $product, Image $image): void
+    {
+        $filenames = app(ProductImageFilenameService::class);
+        $extension = (string) ($image->imageAsset?->extension ?: pathinfo((string) $image->image_path, PATHINFO_EXTENSION));
+        $position = max(1, (int) $image->position);
+        $version = $filenames->nextAvailableImportVersion($product, $position, 1);
+        Image::withoutEvents(function () use ($image, $filenames, $product, $position, $version, $extension): void {
+            $image->forceFill([
+                'filename_version' => $version,
+                'approved_filename' => $filenames->generateApprovedImportFilename($product, $position, $version, $extension),
+                'filename_mode' => Image::FILENAME_MODE_MANUAL,
+            ])->save();
+        });
     }
 
     private function shiftFollowingImages(Product $product, int $position): void

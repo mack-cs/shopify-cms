@@ -13,6 +13,8 @@ use App\Models\Variant;
 use App\Services\ComponentStackPropagation;
 use App\Services\ExternalAgentLifestyleSubmissionService;
 use App\Services\ImageOwnership;
+use App\Services\ImageUploadOperations;
+use App\Services\ProductImageBackupService;
 use App\Services\ProductShopifyUpdater;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Bus;
@@ -626,4 +628,66 @@ it('returns every current readiness blocker under its own code', function (): vo
     submitLifestyle($product, 'several-blockers')->assertStatus(422)
         ->assertJsonValidationErrors(['shopify_handle_missing', 'shopify_creation_unverified', 'lip_not_specified'])
         ->assertJsonMissingValidationErrors(['lifestyle_image_position']);
+});
+
+it('gives an approved lifestyle image the versioned import filename sent to Shopify', function (): void {
+    $reviewer = User::factory()->create();
+    $service = app(ExternalAgentLifestyleSubmissionService::class);
+    $product = submissionProduct($this->import, 210, 'draft', [
+        'handle' => 'test-stack-sunshine-sangria-secrets-stack',
+        'title' => 'Test Stack Sunshine, Sangria & Secrets Stack',
+        'first_image_auto_rename_completed_at' => now(),
+    ]);
+    submissionDraft($product, 1);
+    submitLifestyle($product, 'versioned-normal')->assertCreated();
+    $service->approve(ExternalAgentLifestyleSubmission::query()->where('idempotency_key', 'versioned-normal')->firstOrFail(), $reviewer->id);
+    $first = Image::query()->where('product_id', $product->id)->firstOrFail();
+
+    expect($first->approved_filename)->toBe('test-stack-sunshine-sangria-secrets-stack-1-v1.jpg')
+        ->and($first->filename_version)->toBe(1)
+        ->and($first->desiredSyncSourceUrl())->toContain('test-stack-sunshine-sangria-secrets-stack-1-v1.jpg')
+        ->and($first->approved_filename)->not->toBe('test-stack-sunshine-sangria-secrets-stack-01.jpg');
+
+    submitLifestyle($product, 'versioned-replacement', bytes: submissionJpeg(24, 36))->assertCreated();
+    $service->approve(ExternalAgentLifestyleSubmission::query()->where('idempotency_key', 'versioned-replacement')->firstOrFail(), $reviewer->id);
+    $replacement = Image::query()->where('product_id', $product->id)->where('position', 1)->where('id', '!=', $first->id)->firstOrFail();
+
+    expect($replacement->approved_filename)->toBe('test-stack-sunshine-sangria-secrets-stack-1-v2.jpg')
+        ->and($replacement->filename_version)->toBe(2)
+        ->and($first->fresh()->approved_filename)->toBe('test-stack-sunshine-sangria-secrets-stack-1-v1.jpg')
+        ->and($first->fresh()->filename_version)->toBe(1)
+        ->and($replacement->desiredSyncSourceUrl())->toContain('test-stack-sunshine-sangria-secrets-stack-1-v2.jpg');
+
+    $operation = app(ImageUploadOperations::class)->claim($replacement->fresh(), (string) $product->shopify_id, []);
+    expect($operation->source_url)->toContain('test-stack-sunshine-sangria-secrets-stack-1-v2.jpg')
+        ->and($replacement->fresh()->filename_version)->toBe(2)
+        ->and($first->fresh()->filename_version)->toBe(1);
+
+    $stack = submissionProduct($this->import, 211, 'draft', [
+        'handle' => 'test-stack-sunshine-sangria-secrets-stack-b',
+        'is_bundle' => true,
+        'first_image_auto_rename_completed_at' => now(),
+    ]);
+    $component = submissionProduct($this->import, 212, 'active');
+    $componentAsset = app(ProductImageBackupService::class)->storeManagedUpload(submissionJpeg(12, 16), 'jpg', 'image/jpeg', 'component.jpg');
+    Image::withoutEvents(fn () => Image::create([
+        'product_id' => $component->id,
+        'position' => 2,
+        'image_asset_id' => $componentAsset->id,
+        'backup_status' => Image::BACKUP_STATUS_BACKED_UP,
+        'backup_completed_at' => now(),
+        'sync_state' => Image::SYNC_STATE_LOCAL_NEW,
+    ]));
+    submissionDraft($stack, 1, ['bundle_product_ids' => [$component->id]]);
+    submitLifestyle($stack, 'versioned-stack')->assertCreated();
+    $service->approve(ExternalAgentLifestyleSubmission::query()->where('idempotency_key', 'versioned-stack')->firstOrFail(), $reviewer->id);
+    $stackImage = Image::query()->where('product_id', $stack->id)->where('ownership', ImageOwnership::STACK_OWNED)->firstOrFail();
+
+    app(ComponentStackPropagation::class)->stageStack($stack->fresh());
+
+    expect($stackImage->fresh()->approved_filename)->toBe('test-stack-sunshine-sangria-secrets-stack-b-1-v1.jpg')
+        ->and($stackImage->fresh()->filename_version)->toBe(1)
+        ->and($stackImage->fresh()->ownership)->toBe(ImageOwnership::STACK_OWNED)
+        ->and(Image::query()->where('product_id', $stack->id)->where('ownership', ImageOwnership::COMPONENT_INHERITED)->count())->toBe(1)
+        ->and(Image::query()->where('product_id', $stack->id)->pluck('approved_filename')->unique()->count())->toBe(2);
 });
