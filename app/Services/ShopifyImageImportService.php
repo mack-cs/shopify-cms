@@ -961,7 +961,7 @@ class ShopifyImageImportService
             if (! $component instanceof Product) {
                 continue;
             }
-            $image = app(ComponentPhotographSelector::class)->positionOne($component);
+            $image = app(ComponentPhotographSelector::class)->componentSource($component);
             if ($image instanceof Image && ($reason = $this->prepareInheritedSource($image, $component)) !== null) {
                 $rejected[(int) $image->id] = $reason;
                 $sku = trim((string) ($component->variants()->orderBy('id')->value('sku') ?: $component->handle));

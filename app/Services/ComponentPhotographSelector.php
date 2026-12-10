@@ -25,6 +25,42 @@ final class ComponentPhotographSelector
         return $primary->first();
     }
 
+    /**
+     * The photograph a stack rebuild may copy from a component.
+     * An explicit original selection wins. Otherwise the earliest component-owned
+     * photograph is used, including one that is not at position 1. A photograph
+     * classified as lifestyle is not an original component photograph.
+     */
+    public function componentSource(Product $product): ?Image
+    {
+        $images = $product->images()->with('imageAsset')->get()
+            ->filter(fn (Image $image): bool => $this->isCopyableComponentPhotograph($image))
+            ->sortBy(fn (Image $image): array => [$image->position ?? PHP_INT_MAX, $image->id])
+            ->values();
+        if ($images->isEmpty()) {
+            return null;
+        }
+        $explicit = $images->filter(fn (Image $image): bool => $this->isExplicitOriginal($image))->values();
+
+        return ($explicit->isNotEmpty() ? $explicit : $images)->first();
+    }
+
+    private function isCopyableComponentPhotograph(Image $image): bool
+    {
+        if ($image->source_image_id !== null || $image->ownership === ImageOwnership::COMPONENT_INHERITED) {
+            return false;
+        }
+
+        return app(ImageGenerationEvidence::class)->currentDesignation($image)?->role !== 'lifestyle';
+    }
+
+    private function isExplicitOriginal(Image $image): bool
+    {
+        $record = app(ImageGenerationEvidence::class)->currentDesignation($image);
+
+        return $record !== null && (bool) $record->selected && $record->role === 'original';
+    }
+
     public function confirmed(Image $image): bool
     {
         return filled(trim((string) $image->shopify_id))

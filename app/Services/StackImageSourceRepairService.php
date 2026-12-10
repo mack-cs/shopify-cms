@@ -65,15 +65,6 @@ final class StackImageSourceRepairService
             return $base;
         }
 
-        $owned = $stack->allImages()->active()->whereNull('source_image_id')->where('position', 1)->orderBy('id')->get();
-        if ($owned->count() !== 1) {
-            $base['blocked'][] = ($sku !== '' ? $sku : 'Stack '.$stack->id).($owned->isEmpty()
-                ? ' has no owned position-1 image.'
-                : ' has more than one owned position-1 image.');
-
-            return $base;
-        }
-
         $componentIds = $this->componentIds($stack);
         if ($componentIds === []) {
             $base['blocked'][] = ($sku !== '' ? $sku : 'Stack '.$stack->id).' has no component list on its latest draft.';
@@ -81,8 +72,12 @@ final class StackImageSourceRepairService
             return $base;
         }
 
+        $preservedIds = $stack->allImages()->active()->orderBy('position')->orderBy('id')->get()
+            ->filter(fn (Image $image): bool => $this->isPreservedStackImage($image))
+            ->map(fn (Image $image): int => (int) $image->id)
+            ->all();
         $stackImages = $stack->allImages()->active()
-            ->where('position', '>=', 2)
+            ->when($preservedIds !== [], fn ($query) => $query->whereNotIn('id', $preservedIds))
             ->orderBy('position')
             ->orderBy('id')
             ->get();
@@ -96,7 +91,7 @@ final class StackImageSourceRepairService
             }
             $componentImage = $this->componentImage($component);
             if (! $componentImage instanceof Image) {
-                $base['blocked'][] = $this->sku($component).' has no Shopify image that can be linked.';
+                $base['blocked'][] = $this->sku($component).' has no component photograph that can be linked.';
                 continue;
             }
             $matches = $stackImages->filter(fn (Image $image): bool => $this->samePhotograph($componentImage, $image))->values();
@@ -166,16 +161,16 @@ final class StackImageSourceRepairService
 
     private function componentImage(Product $component): ?Image
     {
-        $image = $component->allImages()
-            ->active()
-            ->whereNotNull('shopify_id')
-            ->where('shopify_id', '!=', '')
-            ->orderByRaw('CASE WHEN position IS NULL THEN 1 ELSE 0 END')
-            ->orderBy('position')
-            ->orderBy('id')
-            ->first();
+        return app(ComponentPhotographSelector::class)->componentSource($component);
+    }
 
-        return $image instanceof Image ? $image : null;
+    private function isPreservedStackImage(Image $image): bool
+    {
+        if ($image->ownership === ImageOwnership::STACK_OWNED) {
+            return true;
+        }
+
+        return app(ImageGenerationEvidence::class)->currentDesignation($image)?->role === 'lifestyle';
     }
 
     private function samePhotograph(Image $componentImage, Image $stackImage): bool

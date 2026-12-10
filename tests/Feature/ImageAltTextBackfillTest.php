@@ -21,6 +21,7 @@ use App\Models\User;
 use App\Models\Variant;
 use App\Services\AltTextReconciliationReport;
 use App\Services\ImageAltTextBackfillService;
+use App\Services\ImageOwnership;
 use App\Services\ImageAltTextShopifyWriter;
 use App\Services\Normalizer;
 use App\Services\ProductPartialApprovalService;
@@ -1337,6 +1338,43 @@ it('previews a stack source repair and blocks a stack with no component list', f
         ->and($stack->fresh()->variants()->first()->price)->toEqual('40.00')
         ->and($stack->fresh()->variants()->first()->compare_at_price)->toEqual('80.00')
         ->and($gateway->queries)->toBe([]);
+});
+
+it('links a stack that has no owned position-1 image and keeps several owned images', function (): void {
+    $component = altTextProduct('REPAIR-LATER-COMP');
+    $componentImage = altTextImage($component, 2, 'Later component', 'gid://shopify/MediaImage/9911');
+    Image::withoutEvents(fn () => $componentImage->forceFill(['src' => 'https://cdn.shopify.com/files/later.jpg'])->save());
+    $stack = altTextProduct('REPAIR-LATER', 'gid://shopify/Product/991', true);
+    $copy = altTextImage($stack, 2, 'Existing copy', 'gid://shopify/MediaImage/9912');
+    Image::withoutEvents(fn () => $copy->forceFill(['src' => 'https://cdn.shopify.com/files/later.jpg'])->save());
+    altTextDraft($stack, [$component->id]);
+
+    $linked = app(StackImageSourceRepairService::class)->review([$stack->id], true);
+
+    expect($linked['stacks'][0]['blocked'])->toBe([])
+        ->and($linked['stacks'][0]['applied'])->toBeTrue()
+        ->and($copy->fresh()->source_image_id)->toBe($componentImage->id)
+        ->and($copy->fresh()->position)->toBe(2);
+
+    $ownedStack = altTextProduct('REPAIR-MANY', 'gid://shopify/Product/992', true);
+    $first = altTextImage($ownedStack, 1, 'Owned one', 'gid://shopify/MediaImage/9921');
+    $second = altTextImage($ownedStack, 2, 'Owned two', 'gid://shopify/MediaImage/9922');
+    Image::withoutEvents(function () use ($first, $second): void {
+        $first->forceFill(['ownership' => ImageOwnership::STACK_OWNED])->save();
+        $second->forceFill(['ownership' => ImageOwnership::STACK_OWNED])->save();
+    });
+    $manyCopy = altTextImage($ownedStack, 3, 'Copy', 'gid://shopify/MediaImage/9923');
+    Image::withoutEvents(fn () => $manyCopy->forceFill(['src' => 'https://cdn.shopify.com/files/later.jpg'])->save());
+    altTextDraft($ownedStack, [$component->id]);
+
+    $many = app(StackImageSourceRepairService::class)->review([$ownedStack->id], true);
+
+    expect($many['stacks'][0]['blocked'])->toBe([])
+        ->and($manyCopy->fresh()->source_image_id)->toBe($componentImage->id)
+        ->and($first->fresh()->position)->toBe(1)
+        ->and($first->fresh()->source_image_id)->toBeNull()
+        ->and($second->fresh()->position)->toBe(2)
+        ->and($second->fresh()->alt_text)->toBe('Owned two');
 });
 
 it('resolves a product image id only while pushing approved alt text', function (): void {

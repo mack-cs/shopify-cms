@@ -444,9 +444,9 @@ final class ComponentStackPropagation
 
                 continue;
             }
-            $selected = $this->selector->positionOne($component);
+            $selected = $this->selector->componentSource($component);
             if (! $selected instanceof Image) {
-                $unavailable[] = ($component->handle ?: 'Product #'.$component->id).' has no unique active photograph at position 1.';
+                $unavailable[] = ($component->handle ?: 'Product #'.$component->id).' has no component photograph that can be copied.';
 
                 continue;
             }
@@ -873,14 +873,16 @@ final class ComponentStackPropagation
             [$source->src, $source->shopify_cdn_url, $source->backupPublicUrl()],
         ));
 
-        return $stack->allImages()->active()->whereNull('ownership')
-            ->where('position', '>', 1)->get()->filter(function (Image $image) use ($source, $keys): bool {
-                if ((int) $image->image_asset_id > 0) {
-                    return (int) $image->image_asset_id === (int) $source->image_asset_id;
-                }
+        return $stack->allImages()->active()->whereNull('ownership')->get()->filter(function (Image $image) use ($source, $keys): bool {
+            if (app(ImageGenerationEvidence::class)->currentDesignation($image)?->role === 'lifestyle') {
+                return false;
+            }
+            if ((int) $image->image_asset_id > 0) {
+                return (int) $image->image_asset_id === (int) $source->image_asset_id;
+            }
 
-                return in_array(ShopifyMediaPath::canonical($image->src), $keys, true);
-            })->values();
+            return in_array(ShopifyMediaPath::canonical($image->src), $keys, true);
+        })->values();
     }
 
     /**

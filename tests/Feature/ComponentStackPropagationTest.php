@@ -1494,4 +1494,126 @@ it('removes an inherited stack image without changing the component or another s
         ->and($http->deletedIds)->not->toContain($secondMediaId);
 });
 
+it('rebuilds an empty stack from a component photograph that is not at position 1', function () {
+    [$component, $image] = propagationComponent('LATER', 'later-bytes', null, false);
+    Image::withoutEvents(fn () => $image->forceFill(['position' => 3])->save());
+    $extra = createImportTestAsset('second-later-bytes', 'jpg', 'second-later.jpg');
+    Image::withoutEvents(fn () => Image::create([
+        'product_id' => $component->id, 'position' => 4, 'image_asset_id' => $extra->id,
+        'backup_status' => Image::BACKUP_STATUS_BACKED_UP, 'backup_completed_at' => now(),
+        'sync_state' => Image::SYNC_STATE_LOCAL_NEW,
+    ]));
+    $stack = propagationStack('STACK-EMPTY', [$component->id]);
+
+    $result = app(ComponentStackPropagation::class)->stageStack($stack);
+    $copies = Image::query()->where('product_id', $stack->id)->active()->orderBy('position')->get();
+
+    expect($result['rebuilt'])->toBeTrue()
+        ->and($copies)->toHaveCount(1)
+        ->and($copies[0]->ownership)->toBe(ImageOwnership::COMPONENT_INHERITED)
+        ->and($copies[0]->position)->toBe(1)
+        ->and((int) $copies[0]->source_image_id)->toBe($image->id)
+        ->and((int) $copies[0]->image_asset_id)->toBe((int) $image->image_asset_id);
+
+    app(ComponentStackPropagation::class)->stageStack($stack->fresh());
+    expect(Image::query()->where('product_id', $stack->id)->where('ownership', ImageOwnership::COMPONENT_INHERITED)->active()->count())->toBe(1);
+});
+
+it('keeps owned stack images in order and places inherited photographs after them', function () {
+    [$component] = propagationComponent('ORDERED', 'ordered-bytes', null, false);
+    $stack = propagationStack('STACK-ORDERED', [$component->id]);
+    $owned = [];
+    foreach ([1, 2] as $position) {
+        $owned[$position] = Image::withoutEvents(fn () => Image::create([
+            'product_id' => $stack->id, 'position' => $position, 'ownership' => ImageOwnership::STACK_OWNED,
+            'alt_text' => 'Owned '.$position, 'sync_state' => Image::SYNC_STATE_SYNCED,
+        ]));
+    }
+
+    app(ComponentStackPropagation::class)->stageStack($stack);
+    $inherited = Image::query()->where('product_id', $stack->id)->where('ownership', ImageOwnership::COMPONENT_INHERITED)->active()->get();
+
+    expect($inherited)->toHaveCount(1)
+        ->and($inherited->first()->position)->toBe(3)
+        ->and($owned[1]->fresh()->position)->toBe(1)
+        ->and($owned[2]->fresh()->position)->toBe(2)
+        ->and($owned[1]->fresh()->alt_text)->toBe('Owned 1')
+        ->and($owned[2]->fresh()->ownership)->toBe(ImageOwnership::STACK_OWNED);
+});
+
+it('copies an explicit original instead of an earlier unclassified or lifestyle photograph', function () {
+    [$component, $lifestyle] = propagationComponent('CHOICE', 'lifestyle-bytes', null, false);
+    $unclassifiedAsset = createImportTestAsset('unclassified-bytes', 'jpg', 'unclassified.jpg');
+    $unclassified = Image::withoutEvents(fn () => Image::create([
+        'product_id' => $component->id, 'position' => 2, 'image_asset_id' => $unclassifiedAsset->id,
+        'backup_status' => Image::BACKUP_STATUS_BACKED_UP, 'backup_completed_at' => now(),
+        'sync_state' => Image::SYNC_STATE_LOCAL_NEW, 'photograph_version' => 1,
+    ]));
+    $selectedAsset = createImportTestAsset('selected-bytes', 'jpg', 'selected.jpg');
+    $selected = Image::withoutEvents(fn () => Image::create([
+        'product_id' => $component->id, 'position' => 3, 'image_asset_id' => $selectedAsset->id,
+        'backup_status' => Image::BACKUP_STATUS_BACKED_UP, 'backup_completed_at' => now(),
+        'sync_state' => Image::SYNC_STATE_LOCAL_NEW, 'photograph_version' => 1,
+    ]));
+    $user = User::factory()->create();
+    $evidence = app(\App\Services\ImageGenerationEvidence::class);
+    $lifestyle->forceFill(['photograph_version' => 1])->save();
+    $evidence->designate($lifestyle->fresh('imageAsset'), 'lifestyle', false, $user->id, \App\Services\ImageGenerationEvidence::pin($lifestyle->fresh('imageAsset'), $lifestyle->imageAsset));
+    $evidence->designate($selected->fresh('imageAsset'), 'original', true, $user->id, \App\Services\ImageGenerationEvidence::pin($selected->fresh('imageAsset'), $selected->imageAsset));
+    $stack = propagationStack('STACK-CHOICE', [$component->id]);
+
+    app(ComponentStackPropagation::class)->stageStack($stack);
+    $copy = Image::query()->where('product_id', $stack->id)->where('ownership', ImageOwnership::COMPONENT_INHERITED)->active()->first();
+
+    expect($copy)->not->toBeNull()
+        ->and((int) $copy->source_image_id)->toBe($selected->id)
+        ->and((int) $copy->image_asset_id)->not->toBe((int) $lifestyle->image_asset_id)
+        ->and((int) $copy->image_asset_id)->not->toBe($unclassified->image_asset_id);
+});
+
+it('does not copy a component that has no photograph other than a lifestyle image', function () {
+    [$component, $lifestyle] = propagationComponent('ONLY-LIFE', 'only-life-bytes', null, false);
+    $lifestyle->forceFill(['photograph_version' => 1])->save();
+    app(\App\Services\ImageGenerationEvidence::class)->designate(
+        $lifestyle->fresh('imageAsset'),
+        'lifestyle',
+        false,
+        User::factory()->create()->id,
+        \App\Services\ImageGenerationEvidence::pin($lifestyle->fresh('imageAsset'), $lifestyle->imageAsset),
+    );
+    $stack = propagationStack('STACK-ONLY-LIFE', [$component->id]);
+
+    $result = app(ComponentStackPropagation::class)->stageStack($stack);
+
+    expect($result['rebuilt'])->toBeFalse()
+        ->and($result['unavailable'])->not->toBeEmpty()
+        ->and(Image::query()->where('product_id', $stack->id)->count())->toBe(0);
+});
+
+it('preserves an accepted lifestyle image when the stack is rebuilt again', function () {
+    [$component] = propagationComponent('AFTER-LIFE', 'after-life-bytes', null, false);
+    $stack = propagationStack('STACK-AFTER-LIFE', [$component->id]);
+    app(ComponentStackPropagation::class)->stageStack($stack);
+    $inherited = Image::query()->where('product_id', $stack->id)->where('ownership', ImageOwnership::COMPONENT_INHERITED)->firstOrFail();
+    DB::table('images')->where('product_id', $stack->id)->where('position', '>=', 1)->update([
+        'position' => DB::raw('position + 1'),
+    ]);
+    $lifestyle = Image::withoutEvents(fn () => Image::create([
+        'product_id' => $stack->id, 'position' => 1, 'ownership' => ImageOwnership::STACK_OWNED,
+        'alt_text' => 'Accepted lifestyle', 'sync_state' => Image::SYNC_STATE_LOCAL_NEW,
+        'image_asset_id' => createImportTestAsset('accepted-lifestyle', 'jpg', 'accepted.jpg')->id,
+        'backup_status' => Image::BACKUP_STATUS_BACKED_UP,
+    ]));
+
+    app(ComponentStackPropagation::class)->stageStack($stack->fresh());
+    app(ComponentStackPropagation::class)->stageStack($stack->fresh());
+
+    expect($lifestyle->fresh()->position)->toBe(1)
+        ->and($lifestyle->fresh()->ownership)->toBe(ImageOwnership::STACK_OWNED)
+        ->and($lifestyle->fresh()->alt_text)->toBe('Accepted lifestyle')
+        ->and($inherited->fresh()->position)->toBe(2)
+        ->and($inherited->fresh()->ownership)->toBe(ImageOwnership::COMPONENT_INHERITED)
+        ->and(Image::query()->where('product_id', $stack->id)->where('ownership', ImageOwnership::COMPONENT_INHERITED)->active()->count())->toBe(1);
+});
+
 

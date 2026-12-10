@@ -284,6 +284,25 @@ it('selects component-owned originals in stack order for variable membership and
     expect(Image::query()->where('product_id', $stack->id)->orderBy('position')->pluck('position')->all())->toBe([1, 2]);
 })->with([2, 3]);
 
+it('stays ready for generation when the stack has no lifestyle image and the component photograph is not at position 1', function (): void {
+    $stack = lifestyleProduct($this->import, 21, overrides: ['is_bundle' => true]);
+    $component = lifestyleProduct($this->import, 31, 'active');
+    lifestyleOriginal($component, 3);
+    lifestyleDraft($stack, 4, ['bundle_product_ids' => [$component->id]]);
+
+    $this->getJson("/api/v1/products/{$stack->id}/lifestyle-readiness")
+        ->assertOk()
+        ->assertJsonPath('data.generation_readiness', 'ready')
+        ->assertJsonPath('data.lifestyle_image_position', 4)
+        ->assertJsonPath('data.effective_lifestyle_image_position', 1)
+        ->assertJsonMissing(['code' => 'component_image_missing']);
+    $this->getJson("/api/v1/products/{$stack->id}")
+        ->assertOk()
+        ->assertJsonPath('data.generation_readiness', 'ready')
+        ->assertJsonCount(0, 'data.images')
+        ->assertJsonPath('data.stack_components.0.images.0.position', 3);
+});
+
 function importLifestyleFiles(string $folder, array $files, bool $designated = false): ShopifyImageImportBatch
 {
     foreach ($files as $name => $bytes) {
