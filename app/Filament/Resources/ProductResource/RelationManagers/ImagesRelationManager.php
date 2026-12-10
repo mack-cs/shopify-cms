@@ -307,6 +307,7 @@ class ImagesRelationManager extends RelationManager
                     && ProductResource::canEdit($this->getOwnerRecord()))
                 ->modalHeading('API Update')
                 ->modalDescription('Approve this lifestyle image to add it to the gallery. Shopify is not updated by this action.')
+                ->modalWidth('7xl')
                 ->modalContent(fn (): HtmlString => $this->lifestyleSubmissionPreview())
                 ->modalSubmitActionLabel('Add to gallery')
                 ->action(function (ExternalAgentLifestyleSubmissionService $submissions): void {
@@ -884,16 +885,15 @@ HTML);
         }
 
         $asset = $submission->imageAsset;
-        $preview = '';
+        $url = null;
         if ($asset instanceof ImageAsset && $asset->isAvailable()) {
             try {
                 $disk = Storage::disk($asset->storage_disk ?: 'public');
                 $url = ($asset->storage_disk ?: 'public') === 's3'
                     ? $disk->temporaryUrl($asset->storage_path, now()->addMinutes(15))
                     : $disk->url($asset->storage_path);
-                $preview = '<img src="'.e($url).'" alt="" style="max-width:240px;max-height:240px">';
             } catch (\Throwable) {
-                $preview = '';
+                $url = null;
             }
         }
 
@@ -902,14 +902,16 @@ HTML);
             ? app(ExternalAgentLifestyleSources::class)->effectiveLifestylePosition($product, (int) $submission->lifestyle_image_position)
             : null;
 
-        return new HtmlString(
-            '<p><strong>Agent:</strong> '.e($submission->agent).'</p>'
-            .'<p><strong>Submitted:</strong> '.e((string) $submission->created_at).'</p>'
-            .'<p><strong>Requested position:</strong> '.(int) $submission->lifestyle_image_position.'</p>'
-            .'<p><strong>Insertion position:</strong> '.e($effective === null ? 'Not available until the gallery order is resolved.' : (string) $effective).'</p>'
-            .'<p><strong>Alt text:</strong> '.e($submission->alt_text).'</p>'
-            .$preview
-        );
+        return new HtmlString(view('filament.partials.api-lifestyle-submission-preview', [
+            'imageUrl' => $url,
+            'agent' => $submission->agent,
+            'submittedAt' => (string) $submission->created_at,
+            'requestedPosition' => (int) $submission->lifestyle_image_position,
+            'insertionPosition' => $effective === null
+                ? 'Not available until the gallery order is resolved.'
+                : (string) $effective,
+            'altText' => $submission->alt_text,
+        ])->render());
     }
 
     private function bumpOwnerApprovalVersion(): void
