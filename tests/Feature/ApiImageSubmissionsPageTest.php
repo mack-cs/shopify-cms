@@ -2,6 +2,7 @@
 
 use App\Enums\PermissionEnum;
 use App\Filament\Pages\ApiImageSubmissions;
+use App\Http\Controllers\ApiImageSubmissionThumbnailController;
 use App\Filament\Resources\ProductResource;
 use App\Filament\Resources\ProductResource\Pages\EditProduct;
 use App\Filament\Resources\ProductResource\RelationManagers\ImagesRelationManager;
@@ -551,4 +552,13 @@ it('rejects a selected set with one reason and serves only a small thumbnail', f
     auth()->logout();
     $this->get(route('filament.admin.api-image-submissions.thumbnail', $first))->assertRedirect();
     Http::assertNothingSent();
+});
+
+it('does not decode a product photograph that exceeds the memory limit', function (): void {
+    $limit = 128 * 1024 * 1024;
+    $used = 20 * 1024 * 1024;
+
+    expect(ApiImageSubmissionThumbnailController::decodeFits(2962, 4389, 2992994, $limit, $used))->toBeFalse()
+        ->and(ApiImageSubmissionThumbnailController::decodeFits(400, 600, 20000, $limit, $used))->toBeTrue()
+        ->and(ApiImageSubmissionThumbnailController::decodeFits(2962, 4389, 2992994, -1, $used))->toBeTrue();
 });
