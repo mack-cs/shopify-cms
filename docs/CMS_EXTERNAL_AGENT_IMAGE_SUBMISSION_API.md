@@ -250,7 +250,9 @@ There is no limit on the number of images a person manages in the CMS.
 
 ## Acceptance
 
-On the product Images panel, API Update lists every pending submission. A replacement shows the existing photograph beside the proposed photograph, with the target position, image type, product status, alt text, submission date, and agent. Accept adds or replaces the local gallery image and marks its alt text for review. Reject leaves the gallery unchanged. Submitting or accepting an image does not write to Shopify. Product approval and Shopify synchronization continue to require the existing two-person approval. The centralized API Image Submissions page is not part of this release. It should call `ExternalAgentLifestyleSubmissionService::approve` and `reject` rather than a second workflow.
+On the product Images panel, API Update lists every pending submission. A replacement shows the existing photograph beside the proposed photograph, with the target position, image type, product status, alt text, submission date, and agent. Accept adds or replaces the local gallery image and marks its alt text for review. Reject leaves the gallery unchanged. Submitting or accepting an image does not write to Shopify. Product approval and Shopify synchronization continue to require the existing two-person approval.
+
+Catalog also has an API Image Submissions page directly below Products. It lists the same submission records for individual products and stacks, in draft or active status. Reviewers can accept or reject one submission, or a selected set. Both the page and API Update call `ExternalAgentLifestyleSubmissionService::approve` and `reject`. A rejection can store an optional reason. Accepting still updates only the local gallery: it does not approve the product, approve the alt text, upload the file to Shopify, or rebuild stacks.
 
 ## Filenames
 

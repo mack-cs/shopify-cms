@@ -49,6 +49,7 @@ class ExternalAgentLifestyleSubmission extends Model
         'sync_status',
         'approved_by',
         'approved_at',
+        'rejection_reason',
     ];
 
     protected $casts = [
@@ -68,6 +69,11 @@ class ExternalAgentLifestyleSubmission extends Model
     public function image(): BelongsTo
     {
         return $this->belongsTo(Image::class);
+    }
+
+    public function targetImage(): BelongsTo
+    {
+        return $this->belongsTo(Image::class, 'target_image_id');
     }
 
     public function approver(): BelongsTo

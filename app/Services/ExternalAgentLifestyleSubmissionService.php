@@ -312,9 +312,9 @@ final class ExternalAgentLifestyleSubmissionService
         }
     }
 
-    public function reject(ExternalAgentLifestyleSubmission $submission, int $userId): ExternalAgentLifestyleSubmission
+    public function reject(ExternalAgentLifestyleSubmission $submission, int $userId, ?string $reason = null): ExternalAgentLifestyleSubmission
     {
-        return DB::transaction(function () use ($submission, $userId): ExternalAgentLifestyleSubmission {
+        return DB::transaction(function () use ($submission, $userId, $reason): ExternalAgentLifestyleSubmission {
             $submission = ExternalAgentLifestyleSubmission::query()->lockForUpdate()->findOrFail($submission->id);
             if ($submission->status !== ExternalAgentLifestyleSubmission::STATUS_PENDING) {
                 return $submission;
@@ -325,10 +325,18 @@ final class ExternalAgentLifestyleSubmissionService
                 'approved_by' => $userId,
                 'approved_at' => now(),
                 'sync_status' => 'not_applied',
+                'rejection_reason' => $this->cleanRejectionReason($reason),
             ])->save();
 
             return $submission->fresh();
         });
+    }
+
+    private function cleanRejectionReason(?string $reason): ?string
+    {
+        $reason = trim((string) $reason);
+
+        return $reason === '' ? null : mb_substr($reason, 0, 2000);
     }
 
     private function preserveSharedManagedFiles(Product $product): void

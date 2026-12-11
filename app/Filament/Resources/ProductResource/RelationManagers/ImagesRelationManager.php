@@ -4,9 +4,9 @@ namespace App\Filament\Resources\ProductResource\RelationManagers;
 
 use App\Enums\RolesEnum;
 use App\Filament\Resources\ProductResource;
+use App\Filament\Support\ApiImageSubmissionPreview;
 use App\Models\ExternalAgentLifestyleSubmission;
 use App\Models\Image;
-use App\Models\ImageAsset;
 use App\Models\NewProductDraft;
 use App\Models\Product;
 use App\Models\Variant;
@@ -876,37 +876,13 @@ HTML);
     private function pendingSubmissionPreviews(): array
     {
         $product = $this->getOwnerRecord();
-        $service = app(ExternalAgentLifestyleSubmissionService::class);
 
-        return $this->pendingSubmissions()->map(function (ExternalAgentLifestyleSubmission $submission) use ($product, $service): array {
-            $effective = $product instanceof Product ? $service->effectivePosition($product, $submission) : null;
-            $currentUrl = null;
-            if ($submission->operation === ExternalAgentLifestyleSubmission::OPERATION_REPLACE && $submission->target_image_id) {
-                $current = Image::query()->with('imageAsset')->find($submission->target_image_id);
-                if ($current instanceof Image) {
-                    $currentUrl = $current->backupPublicUrl() ?: $this->normalizeImageUrl($current->src);
-                }
-            }
-
-            return [
-                'id' => $submission->id,
-                'imageUrl' => $this->assetPreviewUrl($submission->imageAsset),
-                'currentImageUrl' => $currentUrl,
-                'agent' => $submission->agent,
-                'submittedAt' => (string) $submission->created_at,
-                'requestedPosition' => (int) $submission->lifestyle_image_position,
-                'insertionPosition' => $effective === null
-                    ? 'Not available until the gallery order is resolved.'
-                    : (string) $effective,
-                'altText' => $submission->alt_text,
-                'imageType' => $submission->image_type ?: 'lifestyle',
-                'operation' => $submission->operation ?: ExternalAgentLifestyleSubmission::OPERATION_INSERT,
-                'productStatus' => $product instanceof Product ? (string) $product->status : '',
-                'targetPosition' => $submission->operation === ExternalAgentLifestyleSubmission::OPERATION_REPLACE
-                    ? $submission->target_position
-                    : null,
-            ];
-        })->all();
+        return $this->pendingSubmissions()->map(
+            fn (ExternalAgentLifestyleSubmission $submission): array => ApiImageSubmissionPreview::payload(
+                $submission,
+                $product instanceof Product ? $product : null,
+            ),
+        )->all();
     }
 
     public function approvePendingSubmission(int $submissionId): void
@@ -941,22 +917,6 @@ HTML);
         abort_unless($submission instanceof ExternalAgentLifestyleSubmission, 404);
 
         return $submission;
-    }
-
-    private function assetPreviewUrl(?ImageAsset $asset): ?string
-    {
-        if (! $asset instanceof ImageAsset || ! $asset->isAvailable()) {
-            return null;
-        }
-        try {
-            $disk = Storage::disk($asset->storage_disk ?: 'public');
-
-            return ($asset->storage_disk ?: 'public') === 's3'
-                ? $disk->temporaryUrl($asset->storage_path, now()->addMinutes(15))
-                : $disk->url($asset->storage_path);
-        } catch (\Throwable) {
-            return null;
-        }
     }
 
     private function bumpOwnerApprovalVersion(): void

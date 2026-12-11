@@ -137,6 +137,34 @@
     </div>
 
     <dl class="api-lifestyle-preview__details">
+        @if (!empty($productName) || !empty($sku) || !empty($productUrl))
+            <div>
+                @if (!empty($productName))
+                    <div>
+                        <dt>Product</dt>
+                        <dd>{{ $productName }}</dd>
+                    </div>
+                @endif
+                @if (!empty($sku))
+                    <div>
+                        <dt>SKU</dt>
+                        <dd>{{ $sku }}</dd>
+                    </div>
+                @endif
+                @if (!empty($productType))
+                    <div>
+                        <dt>Product type</dt>
+                        <dd>{{ $productType }}</dd>
+                    </div>
+                @endif
+                @if (!empty($productUrl))
+                    <div>
+                        <dt>CMS record</dt>
+                        <dd><a href="{{ $productUrl }}" target="_blank" rel="noopener">Open product</a></dd>
+                    </div>
+                @endif
+            </div>
+        @endif
         @if (!empty($imageType) || !empty($operation))
             <div class="api-lifestyle-preview__positions">
                 @if (!empty($imageType))
@@ -187,6 +215,32 @@
             <dt>Alt text</dt>
             <dd>{{ $altText }}</dd>
         </div>
+        @if (!empty($reviewStatus) || !empty($reviewer) || !empty($reviewedAt) || !empty($rejectionReason))
+            @if (!empty($reviewStatus))
+                <div>
+                    <dt>Review outcome</dt>
+                    <dd>{{ $reviewStatus }}</dd>
+                </div>
+            @endif
+            @if (!empty($reviewer))
+                <div>
+                    <dt>Reviewer</dt>
+                    <dd>{{ $reviewer }}</dd>
+                </div>
+            @endif
+            @if (!empty($reviewedAt))
+                <div>
+                    <dt>Review date</dt>
+                    <dd>{{ $reviewedAt }}</dd>
+                </div>
+            @endif
+            @if (!empty($rejectionReason))
+                <div>
+                    <dt>Rejection reason</dt>
+                    <dd>{{ $rejectionReason }}</dd>
+                </div>
+            @endif
+        @endif
     </dl>
 
     @if ($imageUrl)

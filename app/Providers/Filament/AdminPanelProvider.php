@@ -2,6 +2,7 @@
 
 namespace App\Providers\Filament;
 
+use App\Http\Controllers\ApiImageSubmissionThumbnailController;
 use App\Http\Controllers\DeleteApprovalAlertController;
 use App\Http\Controllers\PartialApprovalAlertController;
 use App\Http\Middleware\AuthenticatePanelUser;
@@ -55,6 +56,8 @@ class AdminPanelProvider extends PanelProvider
                     ->name('delete-approval-alerts.reject');
                 Route::get('/partial-approval-alerts', PartialApprovalAlertController::class)
                     ->name('partial-approval-alerts');
+                Route::get('/api-image-submissions/{submission}/thumbnail', ApiImageSubmissionThumbnailController::class)
+                    ->name('api-image-submissions.thumbnail');
             })
             ->colors([
                 'primary' => Color::Amber,
