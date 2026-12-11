@@ -77,6 +77,8 @@ final class NewProductDraftCsvImporter
             'body html' => 'body_html',
             'vendor' => 'vendor',
             'tags' => 'tags',
+            'additional tag' => 'additional_tags',
+            'additional tags' => 'additional_tags',
             'collection' => 'collection_prepopulation',
             'collection tag' => 'collection_prepopulation',
             'collection tags' => 'collection_prepopulation',
@@ -337,6 +339,7 @@ final class NewProductDraftCsvImporter
                 $data = $this->applyImportedTypeCategoryMapping($data);
                 [$data, $appliedCollectionRule] = $this->applyCollectionPrepopulation($data);
                 $data = $this->mergeImportedTagSources($data);
+                [$data, $additionalTags] = $this->pullAdditionalTags($data);
                 if ($appliedCollectionRule === true) {
                     $prepopulationApplied++;
                 } elseif ($appliedCollectionRule === false) {
@@ -532,6 +535,7 @@ final class NewProductDraftCsvImporter
                 } elseif (StyleEditSelection::enabled() && array_key_exists('tags', $data)) {
                     $data['tags'] = app(StyleEditSelection::class)->apply($data['tags'], StyleEditSelection::looks($draft?->tags));
                 }
+                $data = $this->appendAdditionalTags($data, $additionalTags, $draft instanceof NewProductDraft ? $draft : null);
                 $seoRules = [
                     'draft_seo_title' => [
                         'label' => 'SEO title',
@@ -730,6 +734,47 @@ final class NewProductDraftCsvImporter
             TagNormalizer::parseTokens(is_string($data['tags'] ?? null) ? $data['tags'] : null),
             $supplemental
         ));
+
+        return $data;
+    }
+
+    /**
+     * The Additional Tags column is import-only. Its values are appended to the
+     * tags field after generated tags are assigned. A blank cell is ignored so a
+     * later import does not remove tags already stored on the draft.
+     *
+     * @param  array<string, mixed>  $data
+     * @return array{0: array<string, mixed>, 1: array<int, string>}
+     */
+    private function pullAdditionalTags(array $data): array
+    {
+        if (! array_key_exists('additional_tags', $data)) {
+            return [$data, []];
+        }
+
+        $normalized = TagNormalizer::normalizeString(
+            is_string($data['additional_tags']) ? $data['additional_tags'] : null
+        );
+        unset($data['additional_tags']);
+
+        return [$data, TagNormalizer::parseTokens($normalized)];
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     * @param  array<int, string>  $additionalTags
+     * @return array<string, mixed>
+     */
+    private function appendAdditionalTags(array $data, array $additionalTags, ?NewProductDraft $draft): array
+    {
+        if ($additionalTags === []) {
+            return $data;
+        }
+
+        $base = array_key_exists('tags', $data)
+            ? TagNormalizer::parseTokens(is_string($data['tags'] ?? null) ? $data['tags'] : null)
+            : TagNormalizer::parseTokens($draft?->tags);
+        $data['tags'] = TagNormalizer::normalizeFromArray([...$base, ...$additionalTags]);
 
         return $data;
     }

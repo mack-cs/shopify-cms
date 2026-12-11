@@ -825,6 +825,11 @@ class NewProductDraftResource extends Resource
                                         $options += array_combine($looks, $looks);
                                     }
 
+                                    $current = $get('tags');
+                                    foreach (TagNormalizer::parseTokens(is_array($current) ? implode(', ', $current) : (is_string($current) ? $current : null)) as $tag) {
+                                        $options[$tag] = $tag;
+                                    }
+
                                     return $options;
                                 })
                                 ->afterStateUpdated(function ($state, callable $set, Get $get): void {
@@ -9086,11 +9091,11 @@ class NewProductDraftResource extends Resource
             ));
             if (!empty($headers)) {
                 $withHandle = array_merge(['SKU', 'Collection Tag'], $headers);
-                return self::styleEditTemplateHeaders(array_values(array_unique($withHandle)));
+                return self::withAdditionalTagsHeader(self::styleEditTemplateHeaders(array_values(array_unique($withHandle))));
             }
         }
 
-        return self::styleEditTemplateHeaders([
+        return self::withAdditionalTagsHeader(self::styleEditTemplateHeaders([
             'SKU',
             'Title',
             'Collection Tag',
@@ -9119,7 +9124,22 @@ class NewProductDraftResource extends Resource
             'Draft Image Alt Text',
             'Complementary products (Finish the Set, And Get One Free)',
             'Complementary Product SKUs',
-        ]);
+        ]));
+    }
+
+    /**
+     * @param  array<int, string>  $headers
+     * @return array<int, string>
+     */
+    private static function withAdditionalTagsHeader(array $headers): array
+    {
+        $headers = array_values(array_filter(
+            $headers,
+            fn (string $header): bool => strcasecmp(trim($header), 'Additional Tags') !== 0
+        ));
+        $headers[] = 'Additional Tags';
+
+        return $headers;
     }
 
     private static function styleEditTemplateHeaders(array $headers): array

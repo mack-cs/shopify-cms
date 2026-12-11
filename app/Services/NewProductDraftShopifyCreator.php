@@ -865,6 +865,8 @@ GQL;
             app(StyleEditPublisher::class)->publish($draft, (string) $product['id']);
         }
 
+        app(AdditionalProductTags::class)->appendToExistingProduct((string) $product['id'], $draft->tags);
+
         return $this->finishUnlistedLaunch($draft, $product);
     }
 
