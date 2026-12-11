@@ -30,6 +30,11 @@ final class ExternalAgentProductDetails
             ),
         ]);
         $evaluation = $this->sources->evaluate($product);
+        $pending = ExternalAgentLifestyleSubmission::query()
+            ->where('product_id', $product->id)
+            ->where('status', ExternalAgentLifestyleSubmission::STATUS_PENDING)
+            ->orderBy('id')
+            ->get();
         $bases = [];
         foreach ($evaluation['sources'] as $image) {
             $bases[$image->id] = $image->generation_source_basis;
@@ -59,15 +64,29 @@ final class ExternalAgentProductDetails
             'blockers' => $evaluation['blockers'],
             'original_source_images' => $this->links->present($product, $evaluation['sources'], $agent),
             'image_acceptance' => config('external_agent.lifestyle_acceptance'),
-            'pending_lifestyle_submissions' => ExternalAgentLifestyleSubmission::query()
-                ->where('product_id', $product->id)
-                ->where('status', ExternalAgentLifestyleSubmission::STATUS_PENDING)
-                ->orderBy('id')
-                ->get()
+            'pending_lifestyle_submissions' => $pending
+                ->filter(fn (ExternalAgentLifestyleSubmission $submission): bool => $submission->image_type === null
+                    || $submission->image_type === 'lifestyle')
                 ->map(fn (ExternalAgentLifestyleSubmission $submission): array => $submission->toAgentSummary(
                     $product,
                     $this->sources->effectiveLifestylePosition($product, (int) $submission->lifestyle_image_position),
                 ))
+                ->values()
+                ->all(),
+            'pending_image_submissions' => $pending
+                ->map(function (ExternalAgentLifestyleSubmission $submission) use ($product): array {
+                    if ($submission->placement_mode === ExternalAgentLifestyleSubmission::PLACEMENT_CLASSIFIED) {
+                        return $submission->toClassifiedSummary(
+                            $product,
+                            app(ExternalAgentLifestyleSubmissionService::class)->effectivePosition($product, $submission),
+                        );
+                    }
+
+                    return $submission->toAgentSummary(
+                        $product,
+                        $this->sources->effectiveLifestylePosition($product, (int) $submission->lifestyle_image_position),
+                    );
+                })
                 ->all(),
         ];
     }

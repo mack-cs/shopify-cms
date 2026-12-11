@@ -13,6 +13,16 @@ class ExternalAgentLifestyleSubmission extends Model
 
     public const STATUS_REJECTED = 'rejected';
 
+    public const PLACEMENT_DRAFT_LIP = 'draft_lip';
+
+    public const PLACEMENT_CLASSIFIED = 'classified';
+
+    public const PLACEMENT_POSITION = 'position';
+
+    public const OPERATION_INSERT = 'insert';
+
+    public const OPERATION_REPLACE = 'replace';
+
     protected $fillable = [
         'product_id',
         'agent',
@@ -20,9 +30,18 @@ class ExternalAgentLifestyleSubmission extends Model
         'content_sha256',
         'alt_text',
         'lifestyle_image_position',
+        'placement_mode',
+        'operation',
+        'image_type',
         'status',
         'image_asset_id',
         'image_id',
+        'target_image_id',
+        'target_photograph_version',
+        'target_image_asset_id',
+        'target_position',
+        'target_role',
+        'target_ownership',
         'width_px',
         'height_px',
         'byte_size',
@@ -89,6 +108,31 @@ class ExternalAgentLifestyleSubmission extends Model
             'agent' => $this->agent,
             'lifestyle_image_position' => (int) $this->lifestyle_image_position,
             'effective_lifestyle_image_position' => $effectivePosition,
+            'status' => $this->status,
+            'awaiting_approval' => $this->status === self::STATUS_PENDING,
+            'sync_status' => $this->currentSyncStatus(),
+            'alt_text' => $this->alt_text,
+            'submitted_at' => $this->created_at?->toIso8601String(),
+        ];
+    }
+
+    /**
+     * Summary for a lifestyle or flat lay submission whose position the CMS chose.
+     *
+     * @return array<string, mixed>
+     */
+    public function toClassifiedSummary(Product $product, ?int $effectivePosition = null): array
+    {
+        return [
+            'id' => $this->id,
+            'product_id' => $product->id,
+            'sku' => $product->variants()->orderBy('position')->orderBy('id')->value('sku'),
+            'agent' => $this->agent,
+            'image_type' => $this->image_type,
+            'operation' => $this->operation ?: self::OPERATION_INSERT,
+            'intended_position' => (int) $this->lifestyle_image_position,
+            'requested_position' => $this->placement_mode === self::PLACEMENT_POSITION ? (int) $this->target_position : null,
+            'effective_position' => $effectivePosition,
             'status' => $this->status,
             'awaiting_approval' => $this->status === self::STATUS_PENDING,
             'sync_status' => $this->currentSyncStatus(),

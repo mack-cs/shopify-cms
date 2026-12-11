@@ -8,15 +8,24 @@ use App\Http\Controllers\ShopifyAnalyticsExportController;
 use App\Http\Middleware\RequireExternalAgentToken;
 use Illuminate\Support\Facades\Route;
 
-Route::middleware([RequireExternalAgentToken::class, 'throttle:60,1'])->prefix('v1')->group(function (): void {
-    Route::get('/lifestyle-candidates', [ExternalAgentLifestyleController::class, 'candidates']);
-    Route::get('/products/{id}/lifestyle-readiness', [ExternalAgentLifestyleController::class, 'readiness'])->whereNumber('id');
-    Route::get('/products', [ExternalAgentProductController::class, 'products']);
-    Route::get('/products/{id}', [ExternalAgentProductController::class, 'product'])->whereNumber('id');
-    Route::post('/products/{id}/lifestyle-submissions', [ExternalAgentLifestyleController::class, 'store'])->whereNumber('id');
-    Route::post('/lifestyle-submissions', [ExternalAgentLifestyleController::class, 'storeBySku']);
-    Route::get('/product-drafts', [ExternalAgentProductController::class, 'drafts']);
-    Route::get('/product-drafts/{id}', [ExternalAgentProductController::class, 'draft'])->whereNumber('id');
+Route::middleware([RequireExternalAgentToken::class])->prefix('v1')->group(function (): void {
+    Route::middleware('throttle:60,1')->group(function (): void {
+        Route::get('/lifestyle-candidates', [ExternalAgentLifestyleController::class, 'candidates']);
+        Route::get('/products/{id}/lifestyle-readiness', [ExternalAgentLifestyleController::class, 'readiness'])->whereNumber('id');
+        Route::get('/products', [ExternalAgentProductController::class, 'products']);
+        Route::get('/products/{id}', [ExternalAgentProductController::class, 'product'])->whereNumber('id');
+        Route::get('/product-drafts', [ExternalAgentProductController::class, 'drafts']);
+        Route::get('/product-drafts/{id}', [ExternalAgentProductController::class, 'draft'])->whereNumber('id');
+    });
+
+    // The application limiter is the operational control. This route ceiling stays
+    // above a launch batch so it does not reject those submissions first.
+    Route::middleware('throttle:600,1')->group(function (): void {
+        Route::post('/products/{id}/lifestyle-submissions', [ExternalAgentLifestyleController::class, 'store'])->whereNumber('id');
+        Route::post('/lifestyle-submissions', [ExternalAgentLifestyleController::class, 'storeBySku']);
+        Route::post('/products/{id}/image-submissions', [ExternalAgentLifestyleController::class, 'storeImage'])->whereNumber('id');
+        Route::post('/image-submissions', [ExternalAgentLifestyleController::class, 'storeImageBySku']);
+    });
 });
 
 Route::get('/v1/products/{id}/lifestyle-sources/{imageId}', [ExternalAgentLifestyleController::class, 'download'])

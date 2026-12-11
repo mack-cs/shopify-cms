@@ -617,6 +617,11 @@ class ShopifyImageImportService
             $previousAssetId = (int) ($image->image_asset_id ?? 0);
             $replacedPhotograph = $image->exists && ! $photographMatches && $previousAssetId !== (int) $asset->id;
 
+            if ($image instanceof Image && $image->exists) {
+                $reserved = app(ProductImageFilenameService::class);
+                $reserved->reserve($product, $image->approved_filename);
+                $reserved->reserve($product, $image->last_shopify_synced_filename);
+            }
             if ($replacedPhotograph) {
                 // Keep the prior remote evidence while accepting the new CMS photo.
                 // The active upload claim still prevents a second Shopify create.
@@ -691,6 +696,7 @@ class ShopifyImageImportService
                 }
                 $image->forceFill($attributes)->save();
             });
+            app(ProductImageFilenameService::class)->reserve($product, $image->approved_filename);
             if (! $photographMatches) {
                 $this->invalidateGalleryApproval($product);
             }

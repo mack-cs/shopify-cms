@@ -11,7 +11,6 @@ use App\Models\NewProductDraft;
 use App\Models\Product;
 use App\Models\Variant;
 use App\Services\AdminNotification;
-use App\Services\ExternalAgentLifestyleSources;
 use App\Services\ExternalAgentLifestyleSubmissionService;
 use App\Services\ImageAltTextBackfillService;
 use App\Services\ImageGenerationEvidence;
@@ -29,6 +28,7 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\HtmlString;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use RuntimeException;
 
 class ImagesRelationManager extends RelationManager
@@ -302,12 +302,16 @@ class ImagesRelationManager extends RelationManager
                     abort_unless(ProductResource::canEdit($product), 403);
                     $evidence->clearUnavailableSelections($product, (int) Auth::id());
                 }),
-            Tables\Actions\Action::make('approveApiLifestyleUpdate')
-                ->label('API Update')
-                ->visible(fn (): bool => $this->pendingLifestyleSubmission() instanceof ExternalAgentLifestyleSubmission
+            Tables\Actions\Action::make('reviewApiImageSubmissions')
+                ->label(function (): string {
+                    $count = $this->pendingSubmissions()->count();
+
+                    return $count > 1 ? "API Update ({$count})" : 'API Update';
+                })
+                ->visible(fn (): bool => $this->pendingSubmissions()->isNotEmpty()
                     && ProductResource::canEdit($this->getOwnerRecord()))
                 ->modalHeading('API Update')
-                ->modalDescription('Approve this lifestyle image to add it to the gallery. Shopify is not updated by this action.')
+                ->modalDescription('Each submission can be accepted or rejected on its own. Shopify is not updated by this action.')
                 ->modalWidth('6xl')
                 ->extraModalWindowAttributes([
                     'class' => 'api-lifestyle-modal',
@@ -315,32 +319,11 @@ class ImagesRelationManager extends RelationManager
                 ->stickyModalHeader()
                 ->stickyModalFooter()
                 ->modalFooterActionsAlignment(Alignment::End)
-                ->modalContent(fn (): HtmlString => $this->lifestyleSubmissionPreview())
-                ->modalSubmitActionLabel('Add to gallery')
-                ->action(function (ExternalAgentLifestyleSubmissionService $submissions): void {
-                    $product = $this->getOwnerRecord();
-                    abort_unless(ProductResource::canEdit($product), 403);
-                    $submission = $this->pendingLifestyleSubmission();
-                    abort_unless($submission instanceof ExternalAgentLifestyleSubmission, 404);
-                    $submissions->approve($submission, (int) Auth::id());
-                    AdminNotification::send(
-                        Notification::make()->title('Lifestyle image added')->success()
-                    );
-                }),
-            Tables\Actions\Action::make('rejectApiLifestyleUpdate')
-                ->label('Reject API Update')
-                ->color('danger')
-                ->visible(fn (): bool => $this->pendingLifestyleSubmission() instanceof ExternalAgentLifestyleSubmission
-                    && ProductResource::canEdit($this->getOwnerRecord()))
-                ->requiresConfirmation()
-                ->modalDescription('Rejecting leaves the current gallery unchanged.')
-                ->action(function (ExternalAgentLifestyleSubmissionService $submissions): void {
-                    $product = $this->getOwnerRecord();
-                    abort_unless(ProductResource::canEdit($product), 403);
-                    $submission = $this->pendingLifestyleSubmission();
-                    abort_unless($submission instanceof ExternalAgentLifestyleSubmission, 404);
-                    $submissions->reject($submission, (int) Auth::id());
-                }),
+                ->modalSubmitAction(false)
+                ->modalCancelActionLabel('Close')
+                ->modalContent(fn (): HtmlString => new HtmlString(view('filament.partials.api-image-submissions-review', [
+                    'submissions' => $this->pendingSubmissionPreviews(),
+                ])->render())),
             Tables\Actions\CreateAction::make()
                 ->mutateFormDataUsing(fn (array $data): array => $this->normalizeFormData($data))
                 ->after(function (): void {
@@ -870,55 +853,110 @@ HTML);
         return $maxPosition + 1;
     }
 
-    private function pendingLifestyleSubmission(): ?ExternalAgentLifestyleSubmission
+    /**
+     * @return Collection<int, ExternalAgentLifestyleSubmission>
+     */
+    private function pendingSubmissions(): Collection
     {
         $product = $this->getOwnerRecord();
         if (! $product instanceof Product) {
-            return null;
+            return collect();
         }
 
         return ExternalAgentLifestyleSubmission::query()
             ->where('product_id', $product->id)
             ->where('status', ExternalAgentLifestyleSubmission::STATUS_PENDING)
             ->orderBy('id')
-            ->first();
+            ->get();
     }
 
-    private function lifestyleSubmissionPreview(): HtmlString
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function pendingSubmissionPreviews(): array
     {
-        $submission = $this->pendingLifestyleSubmission();
-        if (! $submission instanceof ExternalAgentLifestyleSubmission) {
-            return new HtmlString('');
-        }
-
-        $asset = $submission->imageAsset;
-        $url = null;
-        if ($asset instanceof ImageAsset && $asset->isAvailable()) {
-            try {
-                $disk = Storage::disk($asset->storage_disk ?: 'public');
-                $url = ($asset->storage_disk ?: 'public') === 's3'
-                    ? $disk->temporaryUrl($asset->storage_path, now()->addMinutes(15))
-                    : $disk->url($asset->storage_path);
-            } catch (\Throwable) {
-                $url = null;
-            }
-        }
-
         $product = $this->getOwnerRecord();
-        $effective = $product instanceof Product
-            ? app(ExternalAgentLifestyleSources::class)->effectiveLifestylePosition($product, (int) $submission->lifestyle_image_position)
-            : null;
+        $service = app(ExternalAgentLifestyleSubmissionService::class);
 
-        return new HtmlString(view('filament.partials.api-lifestyle-submission-preview', [
-            'imageUrl' => $url,
-            'agent' => $submission->agent,
-            'submittedAt' => (string) $submission->created_at,
-            'requestedPosition' => (int) $submission->lifestyle_image_position,
-            'insertionPosition' => $effective === null
-                ? 'Not available until the gallery order is resolved.'
-                : (string) $effective,
-            'altText' => $submission->alt_text,
-        ])->render());
+        return $this->pendingSubmissions()->map(function (ExternalAgentLifestyleSubmission $submission) use ($product, $service): array {
+            $effective = $product instanceof Product ? $service->effectivePosition($product, $submission) : null;
+            $currentUrl = null;
+            if ($submission->operation === ExternalAgentLifestyleSubmission::OPERATION_REPLACE && $submission->target_image_id) {
+                $current = Image::query()->with('imageAsset')->find($submission->target_image_id);
+                if ($current instanceof Image) {
+                    $currentUrl = $current->backupPublicUrl() ?: $this->normalizeImageUrl($current->src);
+                }
+            }
+
+            return [
+                'id' => $submission->id,
+                'imageUrl' => $this->assetPreviewUrl($submission->imageAsset),
+                'currentImageUrl' => $currentUrl,
+                'agent' => $submission->agent,
+                'submittedAt' => (string) $submission->created_at,
+                'requestedPosition' => (int) $submission->lifestyle_image_position,
+                'insertionPosition' => $effective === null
+                    ? 'Not available until the gallery order is resolved.'
+                    : (string) $effective,
+                'altText' => $submission->alt_text,
+                'imageType' => $submission->image_type ?: 'lifestyle',
+                'operation' => $submission->operation ?: ExternalAgentLifestyleSubmission::OPERATION_INSERT,
+                'productStatus' => $product instanceof Product ? (string) $product->status : '',
+                'targetPosition' => $submission->operation === ExternalAgentLifestyleSubmission::OPERATION_REPLACE
+                    ? $submission->target_position
+                    : null,
+            ];
+        })->all();
+    }
+
+    public function approvePendingSubmission(int $submissionId): void
+    {
+        $submission = $this->ownedPendingSubmission($submissionId);
+        try {
+            app(ExternalAgentLifestyleSubmissionService::class)->approve($submission, (int) Auth::id());
+        } catch (ValidationException $exception) {
+            Notification::make()
+                ->title('Image was not changed')
+                ->body((string) collect($exception->errors())->flatten()->first())
+                ->warning()
+                ->send();
+
+            return;
+        }
+        AdminNotification::send(Notification::make()->title('Gallery image updated')->success());
+    }
+
+    public function rejectPendingSubmission(int $submissionId): void
+    {
+        $submission = $this->ownedPendingSubmission($submissionId);
+        app(ExternalAgentLifestyleSubmissionService::class)->reject($submission, (int) Auth::id());
+        AdminNotification::send(Notification::make()->title('API update rejected')->success());
+    }
+
+    private function ownedPendingSubmission(int $submissionId): ExternalAgentLifestyleSubmission
+    {
+        $product = $this->getOwnerRecord();
+        abort_unless($product instanceof Product && ProductResource::canEdit($product), 403);
+        $submission = $this->pendingSubmissions()->firstWhere('id', $submissionId);
+        abort_unless($submission instanceof ExternalAgentLifestyleSubmission, 404);
+
+        return $submission;
+    }
+
+    private function assetPreviewUrl(?ImageAsset $asset): ?string
+    {
+        if (! $asset instanceof ImageAsset || ! $asset->isAvailable()) {
+            return null;
+        }
+        try {
+            $disk = Storage::disk($asset->storage_disk ?: 'public');
+
+            return ($asset->storage_disk ?: 'public') === 's3'
+                ? $disk->temporaryUrl($asset->storage_path, now()->addMinutes(15))
+                : $disk->url($asset->storage_path);
+        } catch (\Throwable) {
+            return null;
+        }
     }
 
     private function bumpOwnerApprovalVersion(): void

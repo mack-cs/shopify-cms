@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\ExternalAgentLifestyleSubmission;
 use App\Models\Image;
 use App\Models\NewProductDraft;
 use App\Models\Product;
@@ -173,6 +174,78 @@ final class ExternalAgentLifestyleController
         return response()->json(['message' => 'Product not found.'], 404);
     }
 
+    public function storeImage(Request $request, int $id): JsonResponse
+    {
+        $product = $this->writableProduct($this->access->identifiedProduct($id));
+        if ($product instanceof JsonResponse) {
+            return $product;
+        }
+
+        return $this->classifiedResponse($this->submissions->submitClassified(
+            $request,
+            $product,
+            (string) $request->attributes->get('external_agent_id'),
+        ), $product);
+    }
+
+    public function storeImageBySku(Request $request): JsonResponse
+    {
+        $product = $this->writableSku($request->input('sku'));
+        if ($product instanceof JsonResponse) {
+            return $product;
+        }
+
+        return $this->classifiedResponse($this->submissions->submitClassified(
+            $request,
+            $product,
+            (string) $request->attributes->get('external_agent_id'),
+        ), $product);
+    }
+
+    private function writableProduct(mixed $product): Product|JsonResponse
+    {
+        if (! $product instanceof Product) {
+            return response()->json(['message' => 'Product not found.'], 404);
+        }
+        if (! in_array(strtolower(trim((string) $product->status)), $this->access->writeStatuses(), true)) {
+            return response()->json([
+                'message' => 'This product status does not accept lifestyle image submissions.',
+            ], 403);
+        }
+
+        return $product;
+    }
+
+    private function writableSku(mixed $sku): Product|JsonResponse
+    {
+        $sku = $this->skuFilter->requireSingleSku($sku);
+        $matches = $this->access->whereProductSkus($this->access->identifiedProducts(), [$sku])
+            ->orderBy('products.id')
+            ->get();
+        $writable = $matches->filter(function (Product $product): bool {
+            return in_array(strtolower(trim((string) $product->status)), $this->access->writeStatuses(), true);
+        })->values();
+        if ($writable->count() > 1) {
+            return response()->json([
+                'message' => 'This SKU matches more than one product. Use the CMS product id to choose one.',
+                'errors' => [
+                    'sku' => ['This SKU matches more than one product.'],
+                ],
+                'product_ids' => $writable->pluck('id')->all(),
+            ], 409);
+        }
+        if ($writable->count() === 1) {
+            return $writable->first();
+        }
+        if ($matches->isNotEmpty()) {
+            return response()->json([
+                'message' => 'This product status does not accept lifestyle image submissions.',
+            ], 403);
+        }
+
+        return response()->json(['message' => 'Product not found.'], 404);
+    }
+
     private function streamStored(string $disk, string $path, ?string $mime): Response
     {
         try {
@@ -202,6 +275,19 @@ final class ExternalAgentLifestyleController
             'data' => $result['submission']->toAgentSummary(
                 $product,
                 $this->sources->effectiveLifestylePosition($product, (int) $result['submission']->lifestyle_image_position),
+            ),
+        ], $result['replayed'] ? 200 : 201);
+    }
+
+    /**
+     * @param  array{submission: ExternalAgentLifestyleSubmission, replayed: bool}  $result
+     */
+    private function classifiedResponse(array $result, Product $product): JsonResponse
+    {
+        return response()->json([
+            'data' => $result['submission']->toClassifiedSummary(
+                $product,
+                $this->submissions->effectivePosition($product, $result['submission']),
             ),
         ], $result['replayed'] ? 200 : 201);
     }

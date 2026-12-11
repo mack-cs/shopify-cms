@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\Image;
 use App\Models\Product;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 class ProductImageFilenameService
@@ -61,15 +62,58 @@ class ProductImageFilenameService
         $prefix = substr($sample, 0, -strlen('1.jpg'));
         $pattern = '/^'.preg_quote($prefix, '/').'(\d+)\.[a-z0-9]+$/i';
         $version = $minimum;
-        foreach ($product->allImages()->get(['approved_filename', 'last_shopify_synced_filename']) as $image) {
-            foreach ([$image->approved_filename, $image->last_shopify_synced_filename] as $filename) {
-                if (preg_match($pattern, (string) $filename, $matches)) {
-                    $version = max($version, (int) $matches[1] + 1);
-                }
+        $filenames = $product->allImages()->get(['approved_filename', 'last_shopify_synced_filename'])
+            ->flatMap(fn (Image $image): array => [$image->approved_filename, $image->last_shopify_synced_filename])
+            ->merge(DB::table('product_image_filename_reservations')->where('product_id', $product->id)->pluck('filename'));
+        foreach ($filenames as $filename) {
+            if (preg_match($pattern, (string) $filename, $matches)) {
+                $version = max($version, (int) $matches[1] + 1);
             }
         }
 
         return $version;
+    }
+
+    /**
+     * Remember a filename that was published or assigned so a later image cannot reuse it.
+     */
+    public function reserve(Product $product, mixed $filename): void
+    {
+        $name = trim((string) $filename);
+        if ($name === '' || (int) $product->id < 1) {
+            return;
+        }
+        $now = now();
+        DB::table('product_image_filename_reservations')->insertOrIgnore([
+            'product_id' => $product->id,
+            'filename' => $name,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+    }
+
+    /**
+     * @return array{version: int, filename: string}
+     */
+    public function claimImportFilename(Product $product, int $position, int $minimum, string $extension): array
+    {
+        $version = max(1, $minimum);
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            $version = $this->nextAvailableImportVersion($product, $position, $version);
+            $filename = $this->generateApprovedImportFilename($product, $position, $version, $extension);
+            $inserted = DB::table('product_image_filename_reservations')->insertOrIgnore([
+                'product_id' => $product->id,
+                'filename' => $filename,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+            if ($inserted === 1) {
+                return ['version' => $version, 'filename' => $filename];
+            }
+            $version++;
+        }
+
+        throw new \RuntimeException('Could not reserve a unique image filename.');
     }
 
     public function assignFromCurrentTitle(Product $product, bool $manual = false): int

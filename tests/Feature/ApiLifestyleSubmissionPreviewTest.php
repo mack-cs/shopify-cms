@@ -33,6 +33,51 @@ it('renders a storefront-framed lifestyle preview without a submit control', fun
         ->not->toContain('max-width:240px');
 });
 
+it('lists every pending submission for independent review', function (): void {
+    $html = view('filament.partials.api-image-submissions-review', [
+        'submissions' => [
+            [
+                'id' => 11,
+                'imageUrl' => 'https://cdn.example.test/lifestyle.jpg',
+                'currentImageUrl' => null,
+                'agent' => 'prod-agent-submission',
+                'submittedAt' => '2026-12-11 09:00:00',
+                'requestedPosition' => 2,
+                'insertionPosition' => '2',
+                'altText' => 'A bracelet worn beside a window.',
+                'imageType' => 'lifestyle',
+                'operation' => 'insert',
+            ],
+            [
+                'id' => 12,
+                'imageUrl' => 'https://cdn.example.test/flat-lay.jpg',
+                'currentImageUrl' => 'https://cdn.example.test/current-flat-lay.jpg',
+                'agent' => 'prod-agent-submission',
+                'submittedAt' => '2026-12-11 09:05:00',
+                'requestedPosition' => 3,
+                'insertionPosition' => '3',
+                'altText' => 'Products arranged on linen.',
+                'imageType' => 'flat_lay',
+                'operation' => 'replace',
+            ],
+        ],
+    ])->render();
+
+    expect($html)
+        ->toContain('lifestyle')
+        ->toContain('flat_lay')
+        ->toContain('wire:click="approvePendingSubmission(11)"')
+        ->toContain('wire:click="rejectPendingSubmission(12)"')
+        ->toContain('Add to gallery')
+        ->toContain('Replace gallery image')
+        ->toContain('Existing photograph')
+        ->toContain('Proposed replacement')
+        ->toContain('https://cdn.example.test/current-flat-lay.jpg')
+        ->toContain('type="button"')
+        ->not->toContain('<form')
+        ->not->toContain('type="submit"');
+});
+
 it('keeps the submission details when the image file cannot be previewed', function (): void {
     $html = view('filament.partials.api-lifestyle-submission-preview', [
         'imageUrl' => null,

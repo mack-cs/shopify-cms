@@ -75,6 +75,7 @@
         .api-lifestyle-modal .fi-modal-footer { padding-top: 0.75rem; padding-bottom: 1rem; }
         .api-lifestyle-preview { display: grid; grid-template-columns: auto 24rem; column-gap: 1.5rem; align-items: start; }
         .api-lifestyle-preview__stage { min-width: 0; }
+        .api-lifestyle-preview__compare { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; align-items: start; }
         .api-lifestyle-preview__label { margin: 0 0 0.35rem; color: #6b7280; font-size: 0.75rem; font-weight: 500; line-height: 1rem; text-align: center; }
         .api-lifestyle-preview__frame { display: flex; align-items: center; justify-content: center; width: min(38rem, calc((100dvh - 17rem) * 0.8)); max-width: 100%; aspect-ratio: 4 / 5; margin: 0; padding: 0; overflow: hidden; border: 1px solid #e5e7eb; border-radius: 0.5rem; background: #fff; cursor: zoom-in; }
         .api-lifestyle-preview__frame img { width: 100%; height: 100%; object-fit: cover; object-position: center center; }
@@ -102,8 +103,18 @@
     </style>
 
     <div class="api-lifestyle-preview__stage" x-bind:class="{ 'is-full': full }">
+        <div @class(['api-lifestyle-preview__compare' => !empty($currentImageUrl)])>
+        @if (!empty($currentImageUrl))
+            <div>
+                <p class="api-lifestyle-preview__label">Existing photograph</p>
+                <div class="api-lifestyle-preview__frame">
+                    <img src="{{ $currentImageUrl }}" alt="Existing photograph">
+                </div>
+            </div>
+        @endif
+        <div>
         @if ($imageUrl)
-            <p class="api-lifestyle-preview__label" x-text="full ? 'Full image' : 'Storefront preview · 4:5'">Storefront preview · 4:5</p>
+            <p class="api-lifestyle-preview__label" @if (empty($currentImageUrl)) x-text="full ? 'Full image' : 'Storefront preview · 4:5'" @endif>{{ !empty($currentImageUrl) ? 'Proposed replacement' : 'Storefront preview · 4:5' }}</p>
             <div
                 class="api-lifestyle-preview__frame"
                 role="button"
@@ -121,13 +132,43 @@
         @else
             <div class="api-lifestyle-preview__missing">The submitted image is not available to preview.</div>
         @endif
+        </div>
+        </div>
     </div>
 
     <dl class="api-lifestyle-preview__details">
+        @if (!empty($imageType) || !empty($operation))
+            <div class="api-lifestyle-preview__positions">
+                @if (!empty($imageType))
+                    <div>
+                        <dt>Image type</dt>
+                        <dd>{{ $imageType }}</dd>
+                    </div>
+                @endif
+                @if (!empty($operation))
+                    <div>
+                        <dt>Operation</dt>
+                        <dd>{{ $operation }}</dd>
+                    </div>
+                @endif
+            </div>
+        @endif
         <div>
             <dt>Agent</dt>
             <dd>{{ $agent }}</dd>
         </div>
+        @if (!empty($productStatus))
+            <div>
+                <dt>Product status</dt>
+                <dd>{{ $productStatus }}</dd>
+            </div>
+        @endif
+        @if (!empty($targetPosition))
+            <div>
+                <dt>Target position</dt>
+                <dd>{{ $targetPosition }}</dd>
+            </div>
+        @endif
         <div>
             <dt>Submission date</dt>
             <dd>{{ $submittedAt }}</dd>

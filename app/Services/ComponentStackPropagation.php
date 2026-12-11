@@ -544,6 +544,7 @@ final class ComponentStackPropagation
             }
             $image->save();
         });
+        $filenames->reserve($stack, $image->approved_filename);
     }
 
     /**

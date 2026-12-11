@@ -130,6 +130,12 @@ class ImageObserver
 
     public function deleted(Image $image): void
     {
+        $product = $image->product_id ? Product::find($image->product_id) : null;
+        if ($product instanceof Product) {
+            $filenames = app(ProductImageFilenameService::class);
+            $filenames->reserve($product, $image->getOriginal('approved_filename'));
+            $filenames->reserve($product, $image->getOriginal('last_shopify_synced_filename'));
+        }
         $this->deleteStoredImage($image->getOriginal('image_path'));
 
         $product = $image->product_id ? Product::find($image->product_id) : null;
@@ -307,11 +313,31 @@ class ImageObserver
     private function deleteStoredImage(?string $path): void
     {
         $trimmed = is_string($path) ? trim($path) : '';
-        if ($trimmed === '') {
+        if ($trimmed === '' || $this->storedFileStillReferenced($trimmed)) {
             return;
         }
 
         Storage::disk('public')->delete($trimmed);
+    }
+
+    private function storedFileStillReferenced(string $path): bool
+    {
+        if (Image::query()->where('image_path', $path)->exists()) {
+            return true;
+        }
+        $asset = \App\Models\ImageAsset::query()->where('storage_path', $path)->first();
+        if (! $asset instanceof \App\Models\ImageAsset) {
+            return false;
+        }
+
+        return Image::query()->where(function ($query) use ($asset): void {
+            $query->where('image_asset_id', $asset->id)
+                ->orWhere('last_shopify_synced_image_asset_id', $asset->id);
+        })->exists()
+            || \App\Models\ExternalAgentLifestyleSubmission::query()->where(function ($query) use ($asset): void {
+                $query->where('image_asset_id', $asset->id)
+                    ->orWhere('target_image_asset_id', $asset->id);
+            })->exists();
     }
 
     /**

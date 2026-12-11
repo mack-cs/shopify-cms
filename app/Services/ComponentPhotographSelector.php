@@ -51,7 +51,11 @@ final class ComponentPhotographSelector
             return false;
         }
 
-        return app(ImageGenerationEvidence::class)->currentDesignation($image)?->role !== 'lifestyle';
+        return ! in_array(
+            app(ImageGenerationEvidence::class)->currentDesignation($image)?->role,
+            ImageGenerationEvidence::AGENT_MANAGED_ROLES,
+            true,
+        );
     }
 
     private function isExplicitOriginal(Image $image): bool

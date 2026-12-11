@@ -18,6 +18,13 @@ final class ImageGenerationEvidence
         'unclassified' => 'Unclassified',
         'original' => 'Original product photograph',
         'lifestyle' => 'Lifestyle photograph',
+        'flat_lay' => 'Flat lay photograph',
+    ];
+
+    /** Photographs an agent may submit. These are never a component source. */
+    public const AGENT_MANAGED_ROLES = [
+        'lifestyle',
+        'flat_lay',
     ];
 
     public static function pin(Image $image, ImageAsset $asset): array
@@ -43,8 +50,8 @@ final class ImageGenerationEvidence
         if ($record?->selected) {
             return $current ? 'Selected generation source' : 'Selected source needs review';
         }
-        if ($current && $record->role === 'lifestyle') {
-            return self::ROLES['lifestyle'];
+        if ($current && in_array($record->role, self::AGENT_MANAGED_ROLES, true)) {
+            return self::ROLES[$record->role];
         }
         $uploaded = ShopifyImageImportItem::query()->where('original_image_id', $image->id)
             ->where('product_id', $image->product_id)->where('status', ShopifyImageImportItem::STATUS_UPDATED)
@@ -181,7 +188,7 @@ final class ImageGenerationEvidence
         $primary = $owner->images->filter(fn (Image $image): bool => (int) $image->position === 1);
         $image = $primary->count() === 1 ? $primary->first() : null;
 
-        return $image && $this->owned($image) && $this->currentDesignation($image)?->role !== 'lifestyle'
+        return $image && $this->owned($image) && ! in_array($this->currentDesignation($image)?->role, self::AGENT_MANAGED_ROLES, true)
             ? $this->annotate($image, 'historical_first_image')
             : null;
     }

@@ -31,6 +31,9 @@ beforeEach(function (): void {
         'external_agent.token_hashes' => ['test-agent' => hash('sha256', 'fixture-agent-token')],
         'external_agent.read_statuses' => ['draft'],
         'external_agent.write_statuses' => ['draft'],
+        'external_agent.submissions_enabled' => true,
+        'external_agent.submission_rate_per_minute' => 1000,
+        'external_agent.submission_daily_limit' => 1000,
     ]);
     Http::fake();
     Bus::fake();
@@ -234,9 +237,12 @@ it('accepts any jpeg within 5000 by 5000 and 25 megapixels', function (): void {
         ->assertJsonPath('data.image_acceptance.recommendations.business_reference.acceptable_submission_size', false)
         ->assertJsonPath('data.image_acceptance.recommendations.business_reference.height_px', 5504);
 
+    $number = 410;
     foreach ([[640, 480], [480, 640], [100, 100], [5000, 1000], [1000, 5000], [5000, 5000]] as [$width, $height]) {
+        $case = submissionProduct($this->import, $number++);
+        submissionDraft($case, 1);
         $key = "size-{$width}x{$height}";
-        submitLifestyle($product, $key, bytes: submissionJpeg($width, $height))->assertCreated();
+        submitLifestyle($case, $key, bytes: submissionJpeg($width, $height))->assertCreated();
         $stored = ExternalAgentLifestyleSubmission::query()->where('idempotency_key', $key)->firstOrFail();
         expect($stored->width_px)->toBe($width)->and($stored->height_px)->toBe($height);
     }
@@ -296,7 +302,9 @@ it('stores jpeg and transparent png from the file content and keeps both availab
         ->and(Storage::disk('public')->get($pngAsset->storage_path))->toBe($png);
 
     $jpeg = submissionJpeg();
-    $this->post('/api/v1/products/'.$product->id.'/lifestyle-submissions', [
+    $jpegProduct = submissionProduct($this->import, 44);
+    submissionDraft($jpegProduct, 1);
+    $this->post('/api/v1/products/'.$jpegProduct->id.'/lifestyle-submissions', [
         'image' => UploadedFile::fake()->createWithContent('photo.png', $jpeg),
         'alt_text' => 'A second bracelet on linen.',
         'idempotency_key' => 'jpeg-named-png',
@@ -648,19 +656,17 @@ it('gives an approved lifestyle image the versioned import filename sent to Shop
         ->and($first->desiredSyncSourceUrl())->toContain('test-stack-sunshine-sangria-secrets-stack-1-v1.jpg')
         ->and($first->approved_filename)->not->toBe('test-stack-sunshine-sangria-secrets-stack-01.jpg');
 
-    submitLifestyle($product, 'versioned-replacement', bytes: submissionJpeg(24, 36))->assertCreated();
-    $service->approve(ExternalAgentLifestyleSubmission::query()->where('idempotency_key', 'versioned-replacement')->firstOrFail(), $reviewer->id);
-    $replacement = Image::query()->where('product_id', $product->id)->where('position', 1)->where('id', '!=', $first->id)->firstOrFail();
+    submitLifestyle($product, 'versioned-replacement', bytes: submissionJpeg(24, 36))
+        ->assertStatus(422)
+        ->assertJsonValidationErrors(['classification_exists']);
 
-    expect($replacement->approved_filename)->toBe('test-stack-sunshine-sangria-secrets-stack-1-v2.jpg')
-        ->and($replacement->filename_version)->toBe(2)
-        ->and($first->fresh()->approved_filename)->toBe('test-stack-sunshine-sangria-secrets-stack-1-v1.jpg')
+    expect($first->fresh()->approved_filename)->toBe('test-stack-sunshine-sangria-secrets-stack-1-v1.jpg')
         ->and($first->fresh()->filename_version)->toBe(1)
-        ->and($replacement->desiredSyncSourceUrl())->toContain('test-stack-sunshine-sangria-secrets-stack-1-v2.jpg');
+        ->and($first->fresh()->position)->toBe(1)
+        ->and(Image::query()->where('product_id', $product->id)->count())->toBe(1);
 
-    $operation = app(ImageUploadOperations::class)->claim($replacement->fresh(), (string) $product->shopify_id, []);
-    expect($operation->source_url)->toContain('test-stack-sunshine-sangria-secrets-stack-1-v2.jpg')
-        ->and($replacement->fresh()->filename_version)->toBe(2)
+    $operation = app(ImageUploadOperations::class)->claim($first->fresh(), (string) $product->shopify_id, []);
+    expect($operation->source_url)->toContain('test-stack-sunshine-sangria-secrets-stack-1-v1.jpg')
         ->and($first->fresh()->filename_version)->toBe(1);
 
     $stack = submissionProduct($this->import, 211, 'draft', [

@@ -1,9 +1,26 @@
 <?php
 
+$operationPermissions = json_decode((string) env('EXTERNAL_AGENT_OPERATION_PERMISSIONS', ''), true);
+
 return [
     'token_hashes' => json_decode((string) env('EXTERNAL_AGENT_TOKEN_HASHES', '{}'), true),
     'read_statuses' => explode(',', (string) env('EXTERNAL_AGENT_READ_STATUSES', 'draft')),
     'write_statuses' => explode(',', (string) env('EXTERNAL_AGENT_WRITE_STATUSES', '')),
+    // Image posts only. Read routes stay available when this is false.
+    // Defaults sit above a 40-product launch of about 80 images.
+    'submissions_enabled' => ! in_array(strtolower((string) env('EXTERNAL_AGENT_IMAGE_SUBMISSIONS_ENABLED', 'true')), ['0', 'false', 'no', 'off'], true),
+    'submission_rate_per_minute' => max(1, (int) env('EXTERNAL_AGENT_SUBMISSION_RATE_PER_MINUTE', 120)),
+    'submission_daily_limit' => max(1, (int) env('EXTERNAL_AGENT_SUBMISSION_DAILY_LIMIT', 500)),
+    // Drafts can insert or replace either type. Active products can replace either type and can
+    // insert a flat lay only. Archived products are omitted. Active access still requires active
+    // in write_statuses. Production leaves that list without active.
+    'operation_permissions' => is_array($operationPermissions) ? $operationPermissions : [
+        'draft' => ['insert', 'replace'],
+        'active' => [
+            'insert' => ['flat_lay'],
+            'replace' => ['lifestyle', 'flat_lay'],
+        ],
+    ],
     // Optional local, test or staging fixtures. Persisted evidence takes precedence.
     'original_sources' => [],
     'source_url_ttl_minutes' => 15,
