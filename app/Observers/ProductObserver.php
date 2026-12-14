@@ -3,15 +3,17 @@
 namespace App\Observers;
 
 use App\Models\ChangeLog;
+use App\Models\NewProductDraft;
 use App\Models\Product;
 use App\Models\ShopifyRow;
-use App\Services\Normalizer;
-use App\Services\ProductSeoTracker;
-use App\Services\TagNormalizer;
 use App\Models\Tag;
-use App\Models\NewProductDraft;
+use App\Services\ComponentStackPropagation;
 use App\Services\HeaderStore;
 use App\Services\InventoryOperationContext;
+use App\Services\Normalizer;
+use App\Services\ProductSeoTracker;
+use App\Services\StyleEditSelection;
+use App\Services\TagNormalizer;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 
@@ -20,7 +22,9 @@ class ProductObserver
     public function updating(Product $product): void
     {
         $dirty = $product->getDirty();
-        if (empty($dirty)) return;
+        if (empty($dirty)) {
+            return;
+        }
 
         // 1) Decide which fields should NOT reset approvals
         $ignoreForApprovalReset = [
@@ -49,6 +53,13 @@ class ProductObserver
             'seo_updated_by',
             'engraved_bead_quantity',
             'engraved_bead_configuration',
+            'next_eta_date',
+            'next_eta_date_sync_status',
+            'next_eta_date_synced_value',
+            'next_eta_date_synced_at',
+            'next_eta_date_sync_error',
+            'next_eta_date_desired_version',
+            'next_eta_date_source_changed_at',
         ];
 
         if (InventoryOperationContext::active()) {
@@ -62,7 +73,7 @@ class ProductObserver
             'seo_description',
         ];
 
-        if (!empty(array_intersect($dirtyKeys, $seoTrackedFields))) {
+        if (! empty(array_intersect($dirtyKeys, $seoTrackedFields))) {
             $tracker = app(ProductSeoTracker::class);
             $tracker->stampAttributes($product, Auth::id());
             $dirty['seo_updated_at'] = $product->seo_updated_at;
@@ -75,7 +86,7 @@ class ProductObserver
         // IMPORTANT: don't treat approval_version itself as meaningful
         $meaningful = array_diff($meaningful, ['approval_version']);
 
-        if (!empty($meaningful)) {
+        if (! empty($meaningful)) {
             $product->approval_version = ($product->approval_version ?? 1) + 1;
 
             // Also ensure we don't log approval_version as if user changed it
@@ -105,6 +116,13 @@ class ProductObserver
             'seo_updated_by',
             'engraved_bead_quantity',
             'engraved_bead_configuration',
+            'next_eta_date',
+            'next_eta_date_sync_status',
+            'next_eta_date_synced_value',
+            'next_eta_date_synced_at',
+            'next_eta_date_sync_error',
+            'next_eta_date_desired_version',
+            'next_eta_date_source_changed_at',
         ];
 
         $userId = Auth::id();
@@ -115,14 +133,14 @@ class ProductObserver
             }
 
             ChangeLog::create([
-                'import_id'   => $product->import_id,
-                'product_id'  => $product->id,
-                'changed_by'  => $userId,
-                'model_type'  => Product::class,
-                'model_id'    => $product->id,
-                'field'       => $field,
-                'old_value'   => (string) $product->getOriginal($field),
-                'new_value'   => is_scalar($newValue) ? (string)$newValue : json_encode($newValue),
+                'import_id' => $product->import_id,
+                'product_id' => $product->id,
+                'changed_by' => $userId,
+                'model_type' => Product::class,
+                'model_id' => $product->id,
+                'field' => $field,
+                'old_value' => (string) $product->getOriginal($field),
+                'new_value' => is_scalar($newValue) ? (string) $newValue : json_encode($newValue),
             ]);
         }
     }
@@ -152,7 +170,7 @@ class ProductObserver
         $this->syncTagsForProduct($product);
         if ($becameActive) {
             try {
-                app(\App\Services\ComponentStackPropagation::class)->dispatchEligibleBlockedRetirements((int) $product->id);
+                app(ComponentStackPropagation::class)->dispatchEligibleBlockedRetirements((int) $product->id);
             } catch (\Throwable $exception) {
                 logger()->warning('Blocked stack retirement was not queued.', [
                     'product_id' => $product->id,
@@ -166,7 +184,7 @@ class ProductObserver
 
     private function syncDraftForProduct(Product $product): void
     {
-        if (!$product->handle) {
+        if (! $product->handle) {
             return;
         }
 
@@ -232,14 +250,15 @@ class ProductObserver
         NewProductDraft::withoutEvents(function () use ($product, $payload): void {
             $draft = $this->findDraftForProduct($product);
 
-            if (!$draft) {
+            if (! $draft) {
                 NewProductDraft::create($payload);
+
                 return;
             }
 
             $updates = $this->draftUpdatesForPayload($draft, $payload);
 
-            if (!empty($updates)) {
+            if (! empty($updates)) {
                 $draft->fill($updates)->save();
             }
         });
@@ -295,7 +314,7 @@ class ProductObserver
 
     private function designValueFromRow(Product $product, ?ShopifyRow $row): ?string
     {
-        if (!$row) {
+        if (! $row) {
             return null;
         }
 
@@ -319,14 +338,14 @@ class ProductObserver
      */
     private function extraDraftPayloadFromRow(Product $product, ?ShopifyRow $row): ?array
     {
-        if (!$row) {
+        if (! $row) {
             return null;
         }
 
         $payload = [];
         foreach (HeaderStore::extraProductHeadersForDraftWorkflow($product->import?->headers ?? []) as $header) {
             $value = $row->get($header, null);
-            if (!is_string($value)) {
+            if (! is_string($value)) {
                 continue;
             }
 
@@ -368,13 +387,13 @@ class ProductObserver
             $preferred = $preferred->fresh();
             $duplicate = $duplicate->fresh();
 
-            if (!$preferred || !$duplicate || $preferred->is($duplicate)) {
+            if (! $preferred || ! $duplicate || $preferred->is($duplicate)) {
                 return;
             }
 
             $updates = $this->mergedDraftValues($preferred, $duplicate);
 
-            if (!empty($updates)) {
+            if (! empty($updates)) {
                 NewProductDraft::query()
                     ->whereKey($preferred->id)
                     ->update($updates);
@@ -547,7 +566,7 @@ class ProductObserver
     }
 
     /**
-     * @param array<string, mixed> $payload
+     * @param  array<string, mixed>  $payload
      * @return array<string, mixed>
      */
     private function draftUpdatesForPayload(NewProductDraft $draft, array $payload): array
@@ -605,7 +624,7 @@ class ProductObserver
         }
 
         foreach ($tokens as $token) {
-            if (! \App\Services\StyleEditSelection::isLook($token)) {
+            if (! StyleEditSelection::isLook($token)) {
                 Tag::firstOrCreate(['name' => $token], ['active' => true]);
             }
         }

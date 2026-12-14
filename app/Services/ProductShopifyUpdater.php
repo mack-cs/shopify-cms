@@ -12,6 +12,8 @@ use App\Models\ShopifyMetafield;
 use App\Models\ShopifyRow;
 use App\Models\Variant;
 use App\Services\EngravedBeads\EngravedBeadConfiguration;
+use App\Services\Procurement\MarkForArchiveMutationAuthorization;
+use App\Services\Procurement\NextEtaDateMutationAuthorization;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
@@ -413,7 +415,7 @@ final class ProductShopifyUpdater
         }
 
         $stringValue = $value ? 'true' : 'false';
-        $authorization = app(\App\Services\Procurement\MarkForArchiveMutationAuthorization::class);
+        $authorization = app(MarkForArchiveMutationAuthorization::class);
         $data = $authorization->run($productId, fn (): array => $this->graphql($this->metafieldsSetMutationWithValue(), [
             'metafields' => [[
                 'ownerId' => $productId,
@@ -481,6 +483,209 @@ GQL, ['id' => $productId]);
         }
 
         throw new \RuntimeException("Unexpected custom.mark_for_archive value [{$raw}] on {$productId}.");
+    }
+
+    /**
+     * Set product metafield custom.next_eta_date. Does not change any other product data.
+     *
+     * @return array{product_id:int,shopify_product_id:string,value:string,readback:string}
+     */
+    public function setNextEtaDateMetafield(Product $product, string $value): array
+    {
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $value) !== 1) {
+            throw new \RuntimeException("Next ETA date [{$value}] must be YYYY-MM-DD.");
+        }
+
+        $productId = $this->resolveProductId($product);
+        if ($productId === null) {
+            throw new \RuntimeException('Product has no Shopify ID and could not be resolved by handle.');
+        }
+
+        $authorization = app(NextEtaDateMutationAuthorization::class);
+        $data = $authorization->run($productId, fn (): array => $this->graphql($this->metafieldsSetMutationWithValue(), [
+            'metafields' => [[
+                'ownerId' => $productId,
+                'namespace' => NextEtaDateMutationAuthorization::NAMESPACE,
+                'key' => NextEtaDateMutationAuthorization::KEY,
+                'type' => NextEtaDateMutationAuthorization::TYPE,
+                'value' => $value,
+            ]],
+        ]));
+
+        $errors = data_get($data, 'metafieldsSet.userErrors', []);
+        if (is_array($errors) && $errors !== []) {
+            $messages = $this->formatUserErrors($errors);
+            throw new \RuntimeException($messages !== '' ? $messages : 'Shopify rejected the next_eta_date metafield update.');
+        }
+
+        $returned = data_get($data, 'metafieldsSet.metafields.0.value');
+        if ($returned !== null && (string) $returned !== $value) {
+            throw new \RuntimeException(
+                "Shopify metafieldsSet returned unexpected next_eta_date value [{$returned}]; expected [{$value}]."
+            );
+        }
+
+        $readback = $this->readNextEtaDateMetafield($productId);
+        if ($readback !== $value) {
+            throw new \RuntimeException(
+                'Shopify did not confirm custom.next_eta_date after metafieldsSet '
+                .'(readback='.($readback ?? 'null').').'
+            );
+        }
+
+        return [
+            'product_id' => (int) $product->id,
+            'shopify_product_id' => $productId,
+            'value' => $value,
+            'readback' => $readback,
+        ];
+    }
+
+    /**
+     * Remove product metafield custom.next_eta_date. An empty date is never sent.
+     *
+     * @return array{product_id:int,shopify_product_id:string,value:null,readback:null}
+     */
+    public function deleteNextEtaDateMetafield(Product $product): array
+    {
+        $productId = $this->resolveProductId($product);
+        if ($productId === null) {
+            throw new \RuntimeException('Product has no Shopify ID and could not be resolved by handle.');
+        }
+
+        $authorization = app(NextEtaDateMutationAuthorization::class);
+        $data = $authorization->run($productId, fn (): array => $this->graphql(<<<'GQL'
+mutation MetafieldsDelete($metafields: [MetafieldIdentifierInput!]!) {
+  metafieldsDelete(metafields: $metafields) {
+    deletedMetafields { ownerId namespace key }
+    userErrors { field message }
+  }
+}
+GQL, [
+            'metafields' => [[
+                'ownerId' => $productId,
+                'namespace' => NextEtaDateMutationAuthorization::NAMESPACE,
+                'key' => NextEtaDateMutationAuthorization::KEY,
+            ]],
+        ]));
+
+        $errors = data_get($data, 'metafieldsDelete.userErrors', []);
+        if (is_array($errors) && $errors !== [] && ! $this->metafieldAlreadyAbsent($errors)) {
+            $messages = $this->formatUserErrors($errors);
+            throw new \RuntimeException($messages !== '' ? $messages : 'Shopify rejected the next_eta_date metafield delete.');
+        }
+
+        $readback = $this->readNextEtaDateMetafield($productId);
+        if ($readback !== null) {
+            throw new \RuntimeException(
+                "Shopify still has custom.next_eta_date [{$readback}] after metafieldsDelete."
+            );
+        }
+
+        return [
+            'product_id' => (int) $product->id,
+            'shopify_product_id' => $productId,
+            'value' => null,
+            'readback' => null,
+        ];
+    }
+
+    public function readNextEtaDateMetafield(string $productId): ?string
+    {
+        $data = $this->graphql(<<<'GQL'
+query ReadNextEtaDate($id: ID!) {
+  product(id: $id) {
+    id
+    nextEtaDate: metafield(namespace: "custom", key: "next_eta_date") {
+      value
+      type
+    }
+  }
+}
+GQL, ['id' => $productId]);
+
+        $product = data_get($data, 'product');
+        if (! is_array($product) || blank($product['id'] ?? null)) {
+            throw new \RuntimeException("Shopify product {$productId} was not found when reading custom.next_eta_date.");
+        }
+
+        $raw = data_get($product, 'nextEtaDate.value');
+        if ($raw === null || trim((string) $raw) === '') {
+            return null;
+        }
+
+        $raw = trim((string) $raw);
+        if (preg_match('/^(\d{4}-\d{2}-\d{2})$/', $raw, $matches) !== 1) {
+            throw new \RuntimeException("Unexpected custom.next_eta_date value [{$raw}] on {$productId}.");
+        }
+
+        return $matches[1];
+    }
+
+    /**
+     * @param  array<int, string>  $productIds
+     * @return array<string, ?string>
+     */
+    public function readNextEtaDates(array $productIds): array
+    {
+        $found = [];
+        foreach (array_chunk(array_values(array_unique($productIds)), 50) as $chunk) {
+            if ($chunk === []) {
+                continue;
+            }
+            $data = $this->graphql(<<<'GQL'
+query ReadNextEtaDates($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    __typename
+    ... on Product {
+      id
+      nextEtaDate: metafield(namespace: "custom", key: "next_eta_date") {
+        value
+      }
+    }
+  }
+}
+GQL, ['ids' => $chunk]);
+
+            foreach (data_get($data, 'nodes', []) as $node) {
+                if (! is_array($node) || ($node['__typename'] ?? null) !== 'Product' || blank($node['id'] ?? null)) {
+                    continue;
+                }
+                $raw = data_get($node, 'nextEtaDate.value');
+                $id = (string) $node['id'];
+                if ($raw === null || trim((string) $raw) === '') {
+                    $found[$id] = null;
+
+                    continue;
+                }
+                $raw = trim((string) $raw);
+                if (preg_match('/^(\d{4}-\d{2}-\d{2})$/', $raw, $matches) !== 1) {
+                    throw new \RuntimeException("Unexpected custom.next_eta_date value [{$raw}] on {$id}.");
+                }
+                $found[$id] = $matches[1];
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * @param  array<int, array{message?:string|null}>  $errors
+     */
+    private function metafieldAlreadyAbsent(array $errors): bool
+    {
+        if ($errors === []) {
+            return false;
+        }
+
+        foreach ($errors as $error) {
+            $message = strtolower(trim((string) ($error['message'] ?? '')));
+            if ($message === '' || (! str_contains($message, 'not found') && ! str_contains($message, 'does not exist'))) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -1255,6 +1460,7 @@ GQL, ['id' => $productId]);
                         throw new \RuntimeException('A variant still references absent media; retirement is not confirmed.');
                     }
                 }
+
                 return;
             }
             if (! collect($nodes)->contains(fn (array $node): bool => ($node['id'] ?? null) === $mediaId && ShopifyProductMediaReader::ready($node))) {
@@ -1977,8 +2183,7 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
      */
     private function updateProduct(
         Product $product, array $scopes, array $coreFields, ?int $userId = null, ?string $syncBatchId = null,
-    ): array
-    {
+    ): array {
         $warnings = [];
         $syncSeo = $this->scopeEnabled($scopes, self::SYNC_SCOPE_SEO);
         $syncProduct = $this->scopeEnabled($scopes, self::SYNC_SCOPE_PRODUCT) && ! empty($coreFields);
@@ -2049,7 +2254,7 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
         $pendingTags = null;
         $styleEditDraft = null;
         if (StyleEditSelection::enabled() && $syncProduct && $this->coreFieldEnabled($coreFields, self::CORE_FIELD_TAGS)) {
-            $styleEditDraft = \App\Models\NewProductDraft::query()->where('shopify_id', $productId)
+            $styleEditDraft = NewProductDraft::query()->where('shopify_id', $productId)
                 ->whereNotNull('payload->'.StyleEditSelection::KEY)->latest('id')->first();
         }
         if (! $styleEditDraft && $syncProduct && $this->coreFieldEnabled($coreFields, self::CORE_FIELD_TAGS) && $tagsRaw !== null) {
@@ -2091,8 +2296,7 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
                 ->latest('seo_updated_at')
                 ->latest('id')
                 ->get();
-            $seoProfile = $seoProfiles->first(fn ($profile) =>
-                $this->nullIfEmpty($profile->draft_seo_title) !== null
+            $seoProfile = $seoProfiles->first(fn ($profile) => $this->nullIfEmpty($profile->draft_seo_title) !== null
                 || $this->nullIfEmpty($profile->draft_seo_description) !== null
             );
             $seo = $seoProfile ? [
@@ -5513,12 +5717,10 @@ GQL;
 
             return $warnings;
         }
-        $galleryConfirmed = $desiredImages->every(fn (array $row): bool =>
-            filled($row['matched_media_id']) && ! ($row['blocked'] ?? false)
+        $galleryConfirmed = $desiredImages->every(fn (array $row): bool => filled($row['matched_media_id']) && ! ($row['blocked'] ?? false)
         );
         if (! $selectedSync && $desiredImages->isNotEmpty() && $galleryConfirmed) {
-            $remoteImages = array_values(array_filter($details['media']['nodes'], fn (array $node): bool =>
-                preg_match('~^gid://shopify/MediaImage/\d+$~', (string) ($node['id'] ?? '')) === 1
+            $remoteImages = array_values(array_filter($details['media']['nodes'], fn (array $node): bool => preg_match('~^gid://shopify/MediaImage/\d+$~', (string) ($node['id'] ?? '')) === 1
             ));
             $retainedIds = $desiredImages->pluck('matched_media_id')->all();
             foreach ($desiredImages as $row) {
@@ -6018,6 +6220,7 @@ GQL;
                 $warnings[] = ['product_id' => $product->id, 'warning' => 'Variant '.$variant->id.': '.$exception->getMessage()];
             }
         }
+
         return $warnings;
     }
 
@@ -6067,7 +6270,7 @@ GQL;
                 if (($remembered = ShopifyMediaPath::rememberableCdnUrl($cdnUrl)) !== null) {
                     $updates['shopify_cdn_url'] = $remembered;
                 }
-                    $current->forceFill($updates)->save();
+                $current->forceFill($updates)->save();
                 if ($remembered !== null && $current->src !== $remembered) {
                     // Read-back changes the delivery URL, while the locked asset stays the same.
                     Image::query()->whereKey($current->id)->update(['src' => $remembered]);
@@ -6915,8 +7118,7 @@ GQL;
      */
     private function publishApprovedImageAlt(
         Product $product, array $photographWarnings, bool $onlyAltApprovedWithPhotograph = false, ?array $selectedImageIds = null,
-    ): array
-    {
+    ): array {
         $images = $product->allImages()->active()->with('imageAsset')
             ->when($selectedImageIds !== null, fn ($query) => $query->whereKey($selectedImageIds))
             ->get();

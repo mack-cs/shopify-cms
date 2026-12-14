@@ -7,6 +7,9 @@ use App\Models\Product;
 use App\Models\Variant;
 use App\Services\NewInTagClassifier;
 use App\Services\NewInTagExpirationService;
+use App\Services\Procurement\MarkForArchiveMutationAuthorization;
+use App\Services\Procurement\NextEtaDateMutationAuthorization;
+use App\Services\Procurement\SupplierReceiptMutationAuthorization;
 use Illuminate\Support\Facades\Schema;
 use RuntimeException;
 
@@ -24,8 +27,15 @@ final class EngravedBeadMutationGuard
             && app(NewInTagClassifier::class)->autoRemoveFrom($tags) === $tags) {
             return;
         }
-        if (app(\App\Services\Procurement\SupplierReceiptMutationAuthorization::class)->permits($query,$variables)) return;
-        if (app(\App\Services\Procurement\MarkForArchiveMutationAuthorization::class)->permits($query, $variables)) return;
+        if (app(SupplierReceiptMutationAuthorization::class)->permits($query, $variables)) {
+            return;
+        }
+        if (app(MarkForArchiveMutationAuthorization::class)->permits($query, $variables)) {
+            return;
+        }
+        if (app(NextEtaDateMutationAuthorization::class)->permits($query, $variables)) {
+            return;
+        }
         $this->check($variables, $query);
     }
 

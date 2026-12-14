@@ -9,10 +9,14 @@ use App\Models\ProcurementPredictionRun;
 use App\Models\ProcurementSupplierOrderLine;
 use App\Models\Variant;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 final class SupplierOrderSummaryService
 {
-    public function __construct(private readonly ProcurementRecommendationCalculator $recommendations) {}
+    public function __construct(
+        private readonly ProcurementRecommendationCalculator $recommendations,
+        private readonly NextEtaDateSyncService $nextEtaDates,
+    ) {}
 
     /** @return array{total_quantity_on_order:int,number_of_wip_orders:int} */
     public function forVariant(int $variantId): array
@@ -77,7 +81,20 @@ final class SupplierOrderSummaryService
             return $stock;
         });
 
-        $this->refreshLatestRecommendation($variant, $stock->total_quantity_on_order);
+        try {
+            $this->refreshLatestRecommendation($variant, (int) $stock->total_quantity_on_order);
+        } finally {
+            try {
+                $variant->loadMissing('product');
+                $this->nextEtaDates->refreshFromVariant($variant);
+            } catch (\Throwable $exception) {
+                Log::error('Next ETA date refresh failed after supplier-order summary update', [
+                    'variant_id' => $variant->id,
+                    'product_id' => $variant->product_id,
+                    'error' => $exception->getMessage(),
+                ]);
+            }
+        }
 
         return $stock;
     }

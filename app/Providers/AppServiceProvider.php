@@ -5,23 +5,39 @@ namespace App\Providers;
 use App\Contracts\ShopifyGraphqlGateway;
 use App\Models\Approval;
 use App\Models\DropdownOption;
+use App\Models\EngravedBeadFamily;
+use App\Models\EngravedBeadOrderLine;
+use App\Models\EngravedBeadSellabilityOperation;
 use App\Models\Image;
+use App\Models\InventoryOperationAudit;
 use App\Models\NewProductDraft;
 use App\Models\Product;
 use App\Models\RequiredField;
 use App\Models\ShopifyCollection;
+use App\Models\ShopifyFulfillment;
+use App\Models\ShopifyStackInventoryMovement;
+use App\Models\ShopifyStackInventoryReservation;
+use App\Models\ShopifyStackOrderEvent;
 use App\Models\Variant;
 use App\Observers\ApprovalObserver;
-use App\Observers\PublicationSnapshotObserver;
 use App\Observers\DropdownOptionObserver;
 use App\Observers\ImageObserver;
 use App\Observers\NewProductDraftObserver;
 use App\Observers\ProductObserver;
+use App\Observers\PublicationSnapshotObserver;
 use App\Observers\RequiredFieldObserver;
 use App\Observers\ShopifyCollectionObserver;
 use App\Observers\VariantObserver;
+use App\Services\Procurement\NextEtaDateMutationAuthorization;
+use App\Services\Procurement\SupplierReceiptMutationAuthorization;
+use App\Services\Shopify\InventoryPipelineHealthCheck;
 use App\Services\ShopifyApiClient;
+use App\Services\ShopYourVibeEditing;
 use App\Services\StackInventoryAuditService;
+use Illuminate\Queue\Events\JobFailed;
+use Illuminate\Queue\Events\JobProcessed;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
@@ -31,8 +47,9 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        $this->app->scoped(\App\Services\ShopYourVibeEditing::class);
-        $this->app->scoped(\App\Services\Procurement\SupplierReceiptMutationAuthorization::class);
+        $this->app->scoped(ShopYourVibeEditing::class);
+        $this->app->scoped(SupplierReceiptMutationAuthorization::class);
+        $this->app->scoped(NextEtaDateMutationAuthorization::class);
         $this->app->bind(ShopifyGraphqlGateway::class, ShopifyApiClient::class);
         $this->app->scoped(StackInventoryAuditService::class);
     }
@@ -42,28 +59,28 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
-        foreach ([\App\Models\ShopifyStackOrderEvent::class, \App\Models\ShopifyFulfillment::class,
-            \App\Models\ShopifyStackInventoryReservation::class, \App\Models\ShopifyStackInventoryMovement::class,
-            \App\Models\InventoryOperationAudit::class, \App\Models\EngravedBeadFamily::class,
-            \App\Models\EngravedBeadOrderLine::class, \App\Models\EngravedBeadSellabilityOperation::class] as $model) {
+        foreach ([ShopifyStackOrderEvent::class, ShopifyFulfillment::class,
+            ShopifyStackInventoryReservation::class, ShopifyStackInventoryMovement::class,
+            InventoryOperationAudit::class, EngravedBeadFamily::class,
+            EngravedBeadOrderLine::class, EngravedBeadSellabilityOperation::class] as $model) {
             $model::saved(function ($record): void {
                 if (! config('inventory_monitor.enabled')) {
                     return;
                 }
                 // Capture this transition even if the next retry succeeds before the minute scan.
                 $snapshot = clone $record;
-                \Illuminate\Support\Facades\DB::afterCommit(function () use ($snapshot): void {
+                DB::afterCommit(function () use ($snapshot): void {
                     try {
-                        app(\App\Services\Shopify\InventoryPipelineHealthCheck::class)->recordChanged($snapshot);
+                        app(InventoryPipelineHealthCheck::class)->recordChanged($snapshot);
                     } catch (\Throwable $error) {
                         logger()->error('Inventory record monitor failed; scheduler will rescan.', ['error' => $error->getMessage()]);
                     }
                 });
             });
         }
-        \Illuminate\Support\Facades\Queue::failing(function (\Illuminate\Queue\Events\JobFailed $event): void {
+        Queue::failing(function (JobFailed $event): void {
             try {
-                app(\App\Services\Shopify\InventoryPipelineHealthCheck::class)->exhausted(
+                app(InventoryPipelineHealthCheck::class)->exhausted(
                     $event->job->payload(), $event->job->getQueue(), $event->exception->getMessage(), $event->job->attempts(),
                 );
             } catch (\Throwable $error) {
@@ -71,12 +88,12 @@ class AppServiceProvider extends ServiceProvider
                 logger()->error('Inventory failure monitor callback failed.', ['error' => $error->getMessage()]);
             }
         });
-        \Illuminate\Support\Facades\Queue::after(function (\Illuminate\Queue\Events\JobProcessed $event): void {
+        Queue::after(function (JobProcessed $event): void {
             if ($event->job->isReleased()) {
                 return;
             }
             try {
-                app(\App\Services\Shopify\InventoryPipelineHealthCheck::class)->completedJob($event->job->payload(), $event->job->getQueue());
+                app(InventoryPipelineHealthCheck::class)->completedJob($event->job->payload(), $event->job->getQueue());
             } catch (\Throwable $error) {
                 logger()->error('Inventory recovery monitor callback failed.', ['error' => $error->getMessage()]);
             }

@@ -31,6 +31,9 @@ class Product extends Model
         'mark_for_archive', 'mark_for_archive_sync_status', 'mark_for_archive_synced_value',
         'mark_for_archive_synced_at', 'mark_for_archive_sync_error',
         'mark_for_archive_desired_version', 'mark_for_archive_source_changed_at',
+        'next_eta_date', 'next_eta_date_sync_status', 'next_eta_date_synced_value',
+        'next_eta_date_synced_at', 'next_eta_date_sync_error',
+        'next_eta_date_desired_version', 'next_eta_date_source_changed_at',
         'engraved_bead_quantity', 'engraved_bead_configuration',
     ];
 
@@ -43,6 +46,11 @@ class Product extends Model
         'mark_for_archive_desired_version' => 'integer',
         'mark_for_archive_synced_at' => 'datetime',
         'mark_for_archive_source_changed_at' => 'datetime',
+        'next_eta_date' => 'date:Y-m-d',
+        'next_eta_date_synced_value' => 'date:Y-m-d',
+        'next_eta_date_desired_version' => 'integer',
+        'next_eta_date_synced_at' => 'datetime',
+        'next_eta_date_source_changed_at' => 'datetime',
         'last_synced_at' => 'datetime',
         'shopify_created_at' => UtcDateTimeCast::class,
         'image_imported_at' => 'datetime',

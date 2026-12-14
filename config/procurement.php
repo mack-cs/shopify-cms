@@ -22,4 +22,9 @@ return [
         env('PROCUREMENT_MARK_FOR_ARCHIVE_SYNC_ENABLED', true),
         FILTER_VALIDATE_BOOLEAN
     ),
+    // Stays off until a dry-run of procurement:reconcile-next-eta-date has been reviewed.
+    'next_eta_sync_enabled' => filter_var(
+        env('PROCUREMENT_NEXT_ETA_SYNC_ENABLED', false),
+        FILTER_VALIDATE_BOOLEAN
+    ),
 ];
