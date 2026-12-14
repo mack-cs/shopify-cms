@@ -5513,6 +5513,21 @@ GQL;
 
             return $warnings;
         }
+        $galleryConfirmed = $desiredImages->every(fn (array $row): bool =>
+            filled($row['matched_media_id']) && ! ($row['blocked'] ?? false)
+        );
+        if (! $selectedSync && $desiredImages->isNotEmpty() && $galleryConfirmed) {
+            $remoteImages = array_values(array_filter($details['media']['nodes'], fn (array $node): bool =>
+                preg_match('~^gid://shopify/MediaImage/\d+$~', (string) ($node['id'] ?? '')) === 1
+            ));
+            $retainedIds = $desiredImages->pluck('matched_media_id')->all();
+            foreach ($desiredImages as $row) {
+                $previous = $row['position'] === null ? null : ($remoteImages[$row['position'] - 1] ?? null);
+                if ($previous !== null && ! in_array($previous['id'], $retainedIds, true)) {
+                    $this->recordApprovedPositionReplacement($row['image'], $row, $previous, $remoteImages);
+                }
+            }
+        }
         foreach ($desiredImages as $row) {
             if (filled($row['matched_media_id']) && ! ($row['blocked'] ?? false)) {
                 $warnings = array_merge($warnings, $this->retireReplacedPosition($product, $row['image'], $row['matched_media_id']));
@@ -5533,14 +5548,11 @@ GQL;
             }
         }
 
-        $warnings = array_merge(
-            $warnings,
-            $selectedSync
-                ? $this->reorderSelectedProductImages($product, $productId, $desiredImages)
-                : $this->reorderProductImages($product, $productId, $desiredImages,
-                    DB::table('inherited_media_retirements')->where('stack_product_id', $product->id)
-                        ->whereIn('replacement_image_id', $desiredImages->map(fn (array $row) => $row['image']->id))->exists())
-        );
+        if ($selectedSync) {
+            $warnings = array_merge($warnings, $this->reorderSelectedProductImages($product, $productId, $desiredImages));
+        } elseif ($galleryConfirmed) {
+            $warnings = array_merge($warnings, $this->reorderProductImages($product, $productId, $desiredImages, verifyOrder: true));
+        }
 
         $this->rememberPhotographOutcomes($product, $desiredImages, $warnings);
 
@@ -5595,7 +5607,11 @@ GQL;
         $warnings = [];
         $image->refresh();
         $snapshots = DB::table('image_revisions')->where('image_id', $image->id)
-            ->where('reason', 'S3 photograph replacement')->pluck('snapshot');
+            ->whereIn('reason', [
+                'S3 photograph replacement',
+                'Agent photograph replacement',
+                'Local photograph replacement',
+            ])->pluck('snapshot');
         $oldMediaIds = $snapshots->map(fn (string $snapshot): array => json_decode($snapshot, true, flags: JSON_THROW_ON_ERROR))
             ->filter(fn (array $snapshot): bool => (int) ($snapshot['product_id'] ?? 0) === (int) $product->id
                 && empty($snapshot['shopify_identity_unresolved'])
@@ -5917,10 +5933,11 @@ GQL;
 
         $desiredOrder = array_values(array_merge(
             $desiredMediaIds,
-            array_values(array_filter(
-                $currentMediaIds,
-                fn (string $id): bool => ! in_array($id, $desiredMediaIds, true)
-            ))
+            collect($currentMediaIds)
+                ->reject(fn (string $id): bool => in_array($id, $desiredMediaIds, true))
+                ->sortBy(fn (string $id): int => str_starts_with($id, 'gid://shopify/MediaImage/') ? 0 : 1)
+                ->values()
+                ->all()
         ));
 
         if ($desiredOrder === $currentMediaIds) {

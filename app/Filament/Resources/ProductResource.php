@@ -25,6 +25,7 @@ use Filament\Tables\Table;
 use Filament\Resources\Resource;
 use Filament\Tables\Actions\Action;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Filament\Forms\Components\Hidden;
 use Filament\Forms\Components\Select;
 use Filament\Forms\Components\CheckboxList;
@@ -2606,14 +2607,13 @@ class ProductResource extends Resource
                     })
                     ->deselectRecordsAfterCompletion(),
                  BulkAction::make('bulkRemoveDuplicateImages')
-                    ->disabled()->tooltip('Use Image Alt Review and the duplicate-position report. Position alone cannot authorize cleanup.')
                     ->label('Hide Duplicate Images')
                     ->icon('heroicon-o-trash')
                     ->color('danger')
                     ->requiresConfirmation()
                     ->modalHeading('Remove duplicate images')
                     ->visible(fn (): bool => Auth::user()?->hasAnyRole([RolesEnum::SuperAdmin->value, RolesEnum::Admin->value]) ?? false)
-                    ->modalDescription('Position-based cleanup is disabled. Review photograph identity, approvals and relationships before any separate cleanup decision.')
+                    ->modalDescription('Hide local copies that match the position, managed photograph and alt text of an image that will stay in the gallery.')
                     ->action(function (Collection $records): void {
                         $productsProcessed = 0;
                         $imagesRemoved = 0;
@@ -2629,19 +2629,20 @@ class ProductResource extends Resource
 
                         self::sendNotification(Notification::make()
                             ->title('Duplicate image cleanup complete')
-                            ->body("Processed {$productsProcessed} product(s). Hid {$imagesRemoved} duplicate image(s).")
-                            ->success()
+                            ->body($imagesRemoved > 0
+                                ? "Processed {$productsProcessed} product(s). Hid {$imagesRemoved} duplicate image(s)."
+                                : 'No eligible local duplicate images were found.')
+                            ->status($imagesRemoved > 0 ? 'success' : 'warning')
                         );
                     })
                     ->deselectRecordsAfterCompletion(),
                 BulkAction::make('bulkDeleteDuplicateImagesForever')
-                    ->disabled()->tooltip('Permanent bulk deletion is disabled to preserve image and approval history.')
                     ->label('Delete Duplicate Images Forever')
                     ->icon('heroicon-o-trash')
                     ->color('danger')
                     ->requiresConfirmation()
                     ->modalHeading('Permanently delete duplicate images?')
-                    ->modalDescription('Historical image rows and their approval evidence are retained. Bulk deletion is disabled.')
+                    ->modalDescription('Permanently remove eligible local duplicate rows. Managed files and archived image revisions are retained.')
                     ->visible(fn (): bool => Auth::user()?->hasRole(RolesEnum::SuperAdmin->value) ?? false)
                     ->action(function (Collection $records): void {
                         $productsProcessed = 0;
@@ -2662,7 +2663,9 @@ class ProductResource extends Resource
 
                         self::sendNotification(Notification::make()
                             ->title('Duplicate images permanently deleted')
-                            ->body("Processed {$productsProcessed} product(s). Deleted {$imagesDeleted} duplicate image row(s).")
+                            ->body($imagesDeleted > 0
+                                ? "Processed {$productsProcessed} product(s). Deleted {$imagesDeleted} duplicate image row(s)."
+                                : 'No eligible local duplicate images were found.')
                             ->status($imagesDeleted > 0 ? 'success' : 'warning')
                         );
                     })
@@ -2702,106 +2705,84 @@ class ProductResource extends Resource
 
     private static function removeDuplicateImagesForProduct(Product $product): int
     {
-        // A position collision is a review signal, never a photograph identity.
-        return 0;
+        return self::cleanUpLocalDuplicateImages($product, permanentlyDelete: false);
     }
 
     private static function deleteDuplicateImagesForProductForever(Product $product): int
     {
-        // Historical records, approval snapshots and relationships must be retained.
-        return 0;
+        return self::cleanUpLocalDuplicateImages($product, permanentlyDelete: true);
     }
 
-    /**
-     * @return \Illuminate\Support\Collection<int|string, \Illuminate\Support\Collection<int, Image>>
-     */
-    private static function duplicateImagePositionGroups(Product $product): Collection
+    private static function cleanUpLocalDuplicateImages(Product $product, bool $permanentlyDelete): int
     {
-        return $product->images()
-            ->whereNotNull('position')
-            ->whereNotIn('sync_state', [
-                Image::SYNC_STATE_LOCAL_DELETED,
-                Image::SYNC_STATE_REMOTE_DELETED,
-            ])
-            ->where(function (Builder $query): void {
-                $query->whereNull('is_duplicate_hidden')
-                    ->orWhere('is_duplicate_hidden', false);
-            })
-            ->orderBy('position')
-            ->orderBy('id')
-            ->get()
-            ->groupBy('position')
-            ->filter(fn (Collection $images): bool => $images->count() > 1)
-            ->map(fn (Collection $images): Collection => $images->sortBy(function (Image $image): array {
-                return [
-                    $image->sync_state === Image::SYNC_STATE_SYNCED ? 0 : 1,
-                    $image->backup_status === Image::BACKUP_STATUS_BACKED_UP ? 0 : 1,
-                    blank($image->shopify_id) ? 1 : 0,
-                    (int) $image->id,
-                ];
-            })->values());
-    }
+        $boundary = app(\App\Services\StackSynchronizationBoundary::class)->prepareGalleryWrite((int) $product->id);
+        try {
+            return DB::transaction(function () use ($product, $permanentlyDelete): int {
+                $product = Product::query()->lockForUpdate()->findOrFail($product->id);
+                $groups = $product->allImages()->where('position', '>', 0)
+                    ->whereNotNull('image_asset_id')->whereNull('ownership')->whereNull('source_image_id')
+                    ->orderBy('id')->lockForUpdate()->get()
+                    ->groupBy(fn (Image $image): string => json_encode([
+                        (int) $image->position, (int) $image->image_asset_id, trim((string) $image->alt_text),
+                    ], JSON_THROW_ON_ERROR));
 
-    /**
-     * @return \Illuminate\Support\Collection<int, Image>
-     */
-    private static function duplicateImagesForPermanentDeletion(Product $product): Collection
-    {
-        $deleteIds = [];
-
-        $allImages = $product->allImages()
-            ->whereNotNull('position')
-            ->orderBy('position')
-            ->orderBy('id')
-            ->get();
-
-        $allImages
-            ->groupBy('position')
-            ->filter(fn (Collection $images): bool => $images->count() > 1)
-            ->each(function (Collection $images) use (&$deleteIds): void {
-                $activeImages = $images
-                    ->filter(fn (Image $image): bool => self::isActiveVisibleImage($image))
-                    ->values();
-
-                $primary = $activeImages->isNotEmpty()
-                    ? self::preferredDuplicateImageToKeep($activeImages)
-                    : null;
-
-                foreach ($images as $image) {
-                    if (!$image instanceof Image || ($primary instanceof Image && $image->is($primary))) {
+                $changed = 0;
+                foreach ($groups as $copies) {
+                    $keeper = $copies->filter(fn (Image $image): bool => self::isActiveVisibleImage($image))
+                        ->sortBy(fn (Image $image): array => [blank($image->shopify_id), (int) $image->id])->first();
+                    if (! $keeper instanceof Image) {
                         continue;
                     }
 
-                    $deleteIds[(int) $image->id] = (int) $image->id;
+                    foreach ($copies as $copy) {
+                        if ($copy->is($keeper) || ! self::canCleanUpLocalDuplicate($copy, $permanentlyDelete)) {
+                            continue;
+                        }
+
+                        if ($permanentlyDelete) {
+                            app(\App\Services\ImagePhotographEvidence::class)->archive($copy, 'Bulk deletion of local duplicate');
+                            // The surviving image still uses the managed file.
+                            $copy->deleteQuietly();
+                        } else {
+                            $copy->hideAsDuplicate($keeper, Auth::id(), 'Bulk cleanup of matching local photograph');
+                        }
+                        $changed++;
+                    }
                 }
-            });
 
-        $product->allImages()
-            ->where(function (Builder $query): void {
-                $query->where('is_duplicate_hidden', true)
-                    ->orWhereNotNull('duplicate_of_image_id');
-            })
-            ->get()
-            ->each(function (Image $image) use (&$deleteIds): void {
-                $deleteIds[(int) $image->id] = (int) $image->id;
-            });
+                if ($permanentlyDelete && $changed > 0) {
+                    Product::withoutEvents(fn () => $product->forceFill([
+                        'approval_version' => ((int) ($product->approval_version ?? 1)) + 1,
+                    ])->save());
+                    app(Normalizer::class)->recalculateErrorsForProduct($product);
+                }
 
-        if ($deleteIds === []) {
-            return collect();
+                return $changed;
+            });
+        } finally {
+            $boundary?->release();
         }
-
-        return Image::query()
-            ->whereIn('id', array_values($deleteIds))
-            ->orderBy('position')
-            ->orderBy('id')
-            ->get();
     }
 
-    private static function preferredDuplicateImageToKeep(Collection $images): ?Image
+    private static function canCleanUpLocalDuplicate(Image $image, bool $permanentlyDelete): bool
     {
-        $first = $images->first();
+        $isNew = $image->sync_state === Image::SYNC_STATE_LOCAL_NEW && ! $image->is_duplicate_hidden;
+        $wasHidden = $permanentlyDelete && $image->sync_state === Image::SYNC_STATE_LOCAL_DELETED && $image->is_duplicate_hidden;
+        if ((! $isNew && ! $wasHidden) || filled($image->shopify_id) || filled($image->src)
+            || filled($image->shopify_cdn_url) || (int) $image->last_shopify_synced_image_asset_id > 0
+            || $image->shopify_media_create_uncertain
+            || in_array($image->alt_text_status, [Image::ALT_APPROVED, Image::ALT_PUBLISHED, Image::ALT_AWAITING_CONFIRMATION], true)) {
+            return false;
+        }
 
-        return $first instanceof Image ? $first : null;
+        $imageId = (int) $image->id;
+
+        return ! Variant::query()->where('image_id', $imageId)->exists()
+            && ! Image::query()->where('source_image_id', $imageId)->orWhere('duplicate_of_image_id', $imageId)->exists()
+            && ! ExternalAgentLifestyleSubmission::query()->where('image_id', $imageId)->orWhere('target_image_id', $imageId)->exists()
+            && ! DB::table('image_generation_designations')->where('image_id', $imageId)->exists()
+            && ! DB::table('component_image_authorizations')->where('image_id', $imageId)->exists()
+            && ! DB::table('image_upload_operations')->where('image_id', $imageId)->exists();
     }
 
     private static function isActiveVisibleImage(Image $image): bool
@@ -2811,24 +2792,6 @@ class ProductResource extends Resource
             Image::SYNC_STATE_REMOTE_DELETED,
         ], true)
             && !(bool) ($image->is_duplicate_hidden ?? false);
-    }
-
-    private static function permanentlyDeleteImageRecord(Image $image): void
-    {
-        $imageId = (int) $image->id;
-        if ($imageId <= 0) {
-            return;
-        }
-
-        Variant::query()
-            ->where('image_id', $imageId)
-            ->update(['image_id' => null]);
-
-        Image::query()
-            ->where('duplicate_of_image_id', $imageId)
-            ->update(['duplicate_of_image_id' => null]);
-
-        $image->delete();
     }
 
     public static function getRelations(): array
