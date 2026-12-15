@@ -31,16 +31,16 @@ return [
 
     'connections' => [
         'inventory-events' => [
-            'driver'=>'database','connection'=>env('DB_QUEUE_CONNECTION'),'table'=>env('DB_QUEUE_TABLE','jobs'),
-            'queue'=>'inventory-events','retry_after'=>360,'after_commit'=>true,
+            'driver' => 'database', 'connection' => env('DB_QUEUE_CONNECTION'), 'table' => env('DB_QUEUE_TABLE', 'jobs'),
+            'queue' => 'inventory-events', 'retry_after' => 360, 'after_commit' => true,
         ],
         'inventory-receipts' => [
-            'driver'=>'database','connection'=>env('DB_QUEUE_CONNECTION'),'table'=>env('DB_QUEUE_TABLE','jobs'),
-            'queue'=>'inventory-receipts','retry_after'=>720,'after_commit'=>true,
+            'driver' => 'database', 'connection' => env('DB_QUEUE_CONNECTION'), 'table' => env('DB_QUEUE_TABLE', 'jobs'),
+            'queue' => 'inventory-receipts', 'retry_after' => 720, 'after_commit' => true,
         ],
         'inventory-reconciliation' => [
-            'driver'=>'database','connection'=>env('DB_QUEUE_CONNECTION'),'table'=>env('DB_QUEUE_TABLE','jobs'),
-            'queue'=>'inventory-reconciliation','retry_after'=>1920,'after_commit'=>true,
+            'driver' => 'database', 'connection' => env('DB_QUEUE_CONNECTION'), 'table' => env('DB_QUEUE_TABLE', 'jobs'),
+            'queue' => 'inventory-reconciliation', 'retry_after' => 1920, 'after_commit' => true,
         ],
         'inventory-sync' => [
             'driver' => 'database', 'connection' => env('DB_QUEUE_CONNECTION'),
@@ -56,6 +56,16 @@ return [
             'driver' => 'database', 'connection' => env('DB_QUEUE_CONNECTION'),
             'table' => env('DB_QUEUE_TABLE', 'jobs'), 'queue' => 'inventory-ledger',
             'retry_after' => 480, 'after_commit' => true,
+        ],
+
+        // One batch stays under the 150-second job timeout. retry_after must stay higher than that timeout.
+        'manual-stock' => [
+            'driver' => 'database',
+            'connection' => env('DB_QUEUE_CONNECTION'),
+            'table' => env('DB_QUEUE_TABLE', 'jobs'),
+            'queue' => 'manual-stock',
+            'retry_after' => 210,
+            'after_commit' => true,
         ],
 
         // Preview pushes may paginate large collections and wait for Shopify jobs.

@@ -2,11 +2,18 @@
 
 namespace App\Providers\Filament;
 
+use App\Filament\Widgets\SeoMetricsStats;
+use App\Filament\Widgets\SeoMetricsTrendChart;
+use App\Filament\Widgets\SeoPeriodComparisonWidget;
+use App\Filament\Widgets\SeoTopEntitiesStackedChart;
 use App\Http\Controllers\ApiImageSubmissionThumbnailController;
+use App\Http\Controllers\Auth\RedirectToLoginController;
 use App\Http\Controllers\DeleteApprovalAlertController;
 use App\Http\Controllers\PartialApprovalAlertController;
 use App\Http\Middleware\AuthenticatePanelUser;
-use App\Http\Controllers\Auth\RedirectToLoginController;
+use App\Http\Middleware\ForcePasswordChange;
+use App\Http\Middleware\RequireTwoFactorAuthentication;
+use App\Services\ManualStock\ManualStockOrderImporter;
 use Filament\Http\Controllers\Auth\LogoutController;
 use Filament\Http\Middleware\AuthenticateSession;
 use Filament\Http\Middleware\DisableBladeIconComponents;
@@ -15,23 +22,17 @@ use Filament\Navigation\NavigationGroup;
 use Filament\Pages;
 use Filament\Panel;
 use Filament\PanelProvider;
-use Filament\Support\Colors\Color;
 use Filament\Support\Assets\Css;
+use Filament\Support\Colors\Color;
 use Filament\View\PanelsRenderHook;
 use Filament\Widgets;
 use Illuminate\Cookie\Middleware\AddQueuedCookiesToResponse;
 use Illuminate\Cookie\Middleware\EncryptCookies;
 use Illuminate\Foundation\Http\Middleware\VerifyCsrfToken;
 use Illuminate\Routing\Middleware\SubstituteBindings;
-use Illuminate\Support\Facades\Route;
 use Illuminate\Session\Middleware\StartSession;
+use Illuminate\Support\Facades\Route;
 use Illuminate\View\Middleware\ShareErrorsFromSession;
-use App\Http\Middleware\ForcePasswordChange;
-use App\Http\Middleware\RequireTwoFactorAuthentication;
-use App\Filament\Widgets\SeoMetricsStats;
-use App\Filament\Widgets\SeoPeriodComparisonWidget;
-use App\Filament\Widgets\SeoMetricsTrendChart;
-use App\Filament\Widgets\SeoTopEntitiesStackedChart;
 
 class AdminPanelProvider extends PanelProvider
 {
@@ -58,6 +59,12 @@ class AdminPanelProvider extends PanelProvider
                     ->name('partial-approval-alerts');
                 Route::get('/api-image-submissions/{submission}/thumbnail', ApiImageSubmissionThumbnailController::class)
                     ->name('api-image-submissions.thumbnail');
+                Route::get('/manual-orders/product-template', function () {
+                    return response(ManualStockOrderImporter::TEMPLATE, 200, [
+                        'Content-Type' => 'text/csv; charset=UTF-8',
+                        'Content-Disposition' => 'attachment; filename="manual-order-products-template.csv"',
+                    ]);
+                })->name('manual-orders.product-template');
             })
             ->colors([
                 'primary' => Color::Amber,

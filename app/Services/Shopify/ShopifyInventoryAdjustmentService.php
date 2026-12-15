@@ -19,6 +19,7 @@ mutation ReceiveProcurementStock($input: InventoryAdjustQuantitiesInput!, $idemp
   }
 }
 GRAPHQL;
+
     public function __construct(
         private readonly ShopifyGraphqlGateway $client,
         private readonly ?InventoryAuditRecorder $audits = null,
@@ -50,7 +51,7 @@ GRAPHQL;
         return $locationId;
     }
 
-    /** @return array{location_id:string,available:int,on_hand:int,committed:int} */
+    /** @return array{location_id:string,available:int,on_hand:int,committed:int,reserved:int} */
     public function currentQuantities(Variant $variant, ?string $locationId = null): array
     {
         $inventoryItemId = trim((string) $variant->shopify_inventory_item_id);
@@ -61,7 +62,7 @@ GRAPHQL;
         $data = $this->client->graphql(<<<'GRAPHQL'
 query ManualStockInventory($id: ID!) {
   inventoryItem(id: $id) {
-    inventoryLevels(first: 50) { nodes { location { id } quantities(names: ["available", "committed", "on_hand"]) { name quantity } } }
+    inventoryLevels(first: 50) { nodes { location { id } quantities(names: ["available", "committed", "on_hand", "reserved"]) { name quantity } } }
   }
 }
 GRAPHQL, ['id' => $inventoryItemId]);
@@ -74,7 +75,71 @@ GRAPHQL, ['id' => $inventoryItemId]);
         $quantities = collect($level['quantities'] ?? [])->mapWithKeys(fn ($row) => [$row['name'] => (int) $row['quantity']]);
 
         return ['location_id' => $locationId, 'available' => (int) $quantities->get('available', 0),
-            'on_hand' => (int) $quantities->get('on_hand', 0), 'committed' => (int) $quantities->get('committed', 0)];
+            'on_hand' => (int) $quantities->get('on_hand', 0), 'committed' => (int) $quantities->get('committed', 0),
+            'reserved' => (int) $quantities->get('reserved', 0)];
+    }
+
+    /**
+     * Read inventory for many variants in chunks of 20. The result is keyed by variant id.
+     *
+     * @param  iterable<int, Variant>  $variants
+     * @return array<int, array{location_id:string,available:int,on_hand:int,committed:int,reserved:int}>
+     */
+    public function currentQuantitiesBatch(iterable $variants, ?string $locationId = null): array
+    {
+        $variants = collect($variants)->keyBy(fn (Variant $variant): int => (int) $variant->id);
+        if ($variants->isEmpty()) {
+            return [];
+        }
+        $locationId = trim((string) ($locationId ?? $this->resolveLocationId($variants->first())));
+        $byItem = [];
+        foreach ($variants->chunk(20) as $chunk) {
+            $ids = $chunk->map(fn (Variant $variant): string => trim((string) $variant->shopify_inventory_item_id))->filter()->values()->all();
+            if ($ids === []) {
+                continue;
+            }
+            $data = $this->client->graphql(<<<'GRAPHQL'
+query ManualStockInventoryBatch($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on InventoryItem {
+      id
+      inventoryLevels(first: 20) {
+        nodes { location { id } quantities(names: ["available", "committed", "on_hand", "reserved"]) { name quantity } }
+      }
+    }
+  }
+}
+GRAPHQL, ['ids' => $ids]);
+            foreach (data_get($data, 'nodes', []) as $node) {
+                if (is_array($node) && ! empty($node['id'])) {
+                    $byItem[(string) $node['id']] = $node;
+                }
+            }
+        }
+
+        $result = [];
+        foreach ($variants as $variant) {
+            $itemId = trim((string) $variant->shopify_inventory_item_id);
+            if ($itemId === '' || ! isset($byItem[$itemId])) {
+                throw new \RuntimeException("Variant {$variant->id} has no Shopify inventory item ID.");
+            }
+            $level = collect(data_get($byItem[$itemId], 'inventoryLevels.nodes', []))->first(
+                fn ($node) => data_get($node, 'location.id') === $locationId
+            );
+            if (! is_array($level)) {
+                throw new \RuntimeException("Shopify inventory was unavailable at location {$locationId}.");
+            }
+            $quantities = collect($level['quantities'] ?? [])->mapWithKeys(fn ($row) => [$row['name'] => (int) $row['quantity']]);
+            $result[(int) $variant->id] = [
+                'location_id' => $locationId,
+                'available' => (int) $quantities->get('available', 0),
+                'on_hand' => (int) $quantities->get('on_hand', 0),
+                'committed' => (int) $quantities->get('committed', 0),
+                'reserved' => (int) $quantities->get('reserved', 0),
+            ];
+        }
+
+        return $result;
     }
 
     public function reservedQuantity(Variant $variant, ?string $locationId = null): int
@@ -115,8 +180,18 @@ GRAPHQL, ['id' => $inventoryItemId]);
         return ctype_digit($id) ? 'gid://shopify/Location/'.$id : $id;
     }
 
-    /** @return array<string, mixed> */
-    public function decreaseOnHand(Variant $variant, int $quantity, string $referenceUri, string $idempotencyKey, ?string $locationId = null, ?int $expectedOnHand = null, ?InventoryAuditContext $audit = null): array
+    /**
+     * Deduct physical on-hand stock.
+     *
+     * Shopify Admin API 2026-01 has no incremental mutation for on_hand. inventoryAdjustQuantities
+     * accepts available, damaged, incoming, quality_control, reserved, and safety_stock only.
+     * on_hand is changed with inventorySetQuantities, compare-and-swap, and quantity name "on_hand".
+     * That mutation rejects a negative absolute quantity, so a deduction that would make on_hand
+     * negative is refused here. Available inventory is never adjusted as a substitute.
+     *
+     * @return array<string, mixed>
+     */
+    public function decreaseOnHand(Variant $variant, int $quantity, string $referenceUri, string $idempotencyKey, ?string $locationId = null, ?int $expectedOnHand = null, ?InventoryAuditContext $audit = null, bool $allowNegative = false): array
     {
         if ($quantity <= 0) {
             throw new \InvalidArgumentException('Inventory deduction quantity must be greater than zero.');
@@ -131,6 +206,7 @@ GRAPHQL, ['id' => $inventoryItemId]);
         if ($targetOnHand < 0) {
             throw new \RuntimeException("Cannot deduct {$quantity}; Shopify On Hand is {$expectedOnHand}.");
         }
+        unset($allowNegative);
         $context = $this->auditContext($audit, $variant, [
             'correlationKey' => $idempotencyKey,
             'workflow' => 'manual_stock',

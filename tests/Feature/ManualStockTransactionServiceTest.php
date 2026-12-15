@@ -1,43 +1,20 @@
 <?php
 
-use App\Models\Import;
+use App\Contracts\ShopifyGraphqlGateway;
+use App\Filament\Resources\ManualStockTransactionResource;
+use App\Models\ChangeLog;
 use App\Models\ManualStockTransaction;
 use App\Models\NewProductDraft;
-use App\Models\Product;
-use App\Models\Variant;
-use App\Models\User;
-use App\Filament\Resources\ManualStockTransactionResource;
 use App\Services\ManualStockTransactionService;
 use App\Services\Shopify\ShopifyInventoryAdjustmentService;
-use App\Contracts\ShopifyGraphqlGateway;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 
 uses(RefreshDatabase::class);
 require_once __DIR__.'/../Support/InventoryAuthorizationFixture.php';
-beforeEach(function () { $this->actingAs(inventoryAuthorizedUser()); });
-
-function manualStockProduct(Import $import, string $title, string $sku, int $remoteId): Product
-{
-    $product = Product::create(['import_id' => $import->id, 'shopify_id' => "gid://shopify/Product/{$remoteId}",
-        'handle' => str($title)->slug(), 'title' => $title, 'status' => 'active']);
-    Variant::create(['product_id' => $product->id, 'sku' => $sku, 'shopify_inventory_item_id' => "gid://shopify/InventoryItem/{$remoteId}",
-        'sync_state' => Variant::SYNC_STATE_SYNCED, 'inventory_tracked' => true]);
-    return $product;
-}
-
-function historicalTransaction(array $lines): ManualStockTransaction
-{
-    $transaction = ManualStockTransaction::create(['transaction_type' => 'direct_order', 'processing_mode' => ManualStockTransaction::MODE_HISTORICAL,
-        'recipient_name' => 'Test recipient', 'reference_number' => 'TEST-1', 'transaction_date' => now(), 'is_historical' => true]);
-    foreach ($lines as [$product, $quantity]) $transaction->items()->create(['product_id' => $product->id, 'product_title' => $product->title, 'quantity' => $quantity]);
-    return $transaction;
-}
-
-function manualStockImport(string $filename): Import
-{
-    return Import::create(['filename' => $filename, 'mode' => 'overwrite', 'status' => 'ready', 'is_current' => true,
-        'is_valid' => true, 'created_by' => inventoryAuthorizedUser()->id]);
-}
+require_once __DIR__.'/../Support/ManualStockFixture.php';
+beforeEach(function () {
+    $this->actingAs(inventoryAuthorizedUser());
+});
 
 it('records historical transactions without calling Shopify', function (): void {
     $import = manualStockImport('manual-stock');
@@ -112,7 +89,7 @@ it('blocks the entire transaction when current Shopify available stock is insuff
     $shopify->shouldReceive('currentQuantities')->once()->andReturn(['location_id' => 'loc-1', 'available' => 2, 'on_hand' => 2, 'committed' => 0]);
     $shopify->shouldNotReceive('decreaseOnHand');
     $result = (new ManualStockTransactionService($shopify))->prepare($transaction);
-    expect($result->status)->toBe('needs_attention')->and($result->last_error)->toContain('SHORT1 needs 4; 2 available');
+    expect($result->status)->toBe('needs_attention')->and($result->last_error)->toContain(ManualStockTransaction::ON_HAND_BLOCKED)->and($result->last_error)->toContain('SHORT1 on hand 2, requested 4, shortfall 2');
 });
 
 it('records a Shopify failure per impact without marking the transaction completed', function (): void {
@@ -121,7 +98,9 @@ it('records a Shopify failure per impact without marking the transaction complet
     $second = manualStockProduct($import, 'Second Product', 'SECOND1', 602);
     $transaction = ManualStockTransaction::create(['transaction_type' => 'direct_order', 'processing_mode' => ManualStockTransaction::MODE_PROCESS,
         'recipient_name' => 'Test', 'transaction_date' => now()]);
-    foreach ([[$first, 1], [$second, 1]] as [$product, $quantity]) $transaction->items()->create(['product_id' => $product->id, 'product_title' => $product->title, 'quantity' => $quantity]);
+    foreach ([[$first, 1], [$second, 1]] as [$product, $quantity]) {
+        $transaction->items()->create(['product_id' => $product->id, 'product_title' => $product->title, 'quantity' => $quantity]);
+    }
     $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
     $shopify->shouldReceive('currentQuantities')->andReturn(['location_id' => 'loc-1', 'available' => 10, 'on_hand' => 10, 'committed' => 0]);
     $shopify->shouldReceive('decreaseOnHand')->withArgs(fn ($variant) => $variant->sku === 'FIRST1')->once()->andReturn(['createdAt' => 'now']);
@@ -165,4 +144,320 @@ it('deducts physical stock by setting Shopify on hand with compare-and-swap', fu
     );
 
     expect(data_get($group, 'changes.0.quantityAfterChange'))->toBe(15);
+});
+
+it('keeps manual product entry and deducts a sufficient Shopify balance once', function (): void {
+    $product = manualStockProduct(manualStockImport('manual-entry'), 'Entered Product', 'ENTER1', 901);
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldReceive('currentQuantities')->andReturn(manualStockLevels(8, 8));
+    $shopify->shouldReceive('decreaseOnHand')->once()->withArgs(fn ($variant, $qty): bool => $variant->sku === 'ENTER1' && $qty === 2)->andReturn(['createdAt' => 'now']);
+    $result = (new ManualStockTransactionService($shopify))->process((new ManualStockTransactionService($shopify))->prepare(manualStockLive($product, 2)));
+
+    expect($result->status)->toBe('completed')->and($result->impacts)->toHaveCount(1);
+});
+
+it('does not deduct when Shopify inventory is insufficient and the override is not confirmed', function (): void {
+    $product = manualStockProduct(manualStockImport('manual-noconfirm'), 'Unconfirmed', 'UNCONF1', 902);
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldReceive('currentQuantities')->andReturn(manualStockLevels(2, 2));
+    $shopify->shouldNotReceive('decreaseOnHand');
+    $service = new ManualStockTransactionService($shopify);
+
+    expect(fn () => $service->process($service->prepare(manualStockLive($product, 5))))
+        ->toThrow(RuntimeException::class, ManualStockTransaction::ON_HAND_BLOCKED);
+});
+
+it('blocks the full deduction when on-hand inventory would become negative', function (): void {
+    $user = inventoryAuthorizedUser();
+    $product = manualStockProduct(manualStockImport('manual-override'), 'Override Product', 'OVER1', 903);
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldReceive('currentQuantities')->andReturn(manualStockLevels(2, 2));
+    $shopify->shouldNotReceive('decreaseOnHand');
+    $service = new ManualStockTransactionService($shopify);
+    $prepared = $service->prepare(manualStockLive($product, 5));
+
+    expect(fn () => $service->process($prepared, $user->id))
+        ->toThrow(RuntimeException::class, ManualStockTransaction::ON_HAND_BLOCKED);
+    expect($prepared->fresh()->status)->toBe('needs_attention')
+        ->and($prepared->fresh()->impacts->where('status', 'completed'))->toHaveCount(0)
+        ->and(ChangeLog::query()->where('field', 'insufficient_stock_override')->exists())->toBeFalse();
+});
+
+it('deducts the full quantity when available is short but on hand stays positive', function (): void {
+    $user = inventoryAuthorizedUser();
+    $product = manualStockProduct(manualStockImport('manual-available-short'), 'Committed Product', 'COMMIT1', 904);
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldReceive('currentQuantities')->andReturn(manualStockLevels(2, 10, 8), manualStockLevels(2, 10, 8), manualStockLevels(-3, 5, 8));
+    $shopify->shouldReceive('decreaseOnHand')->once()->withArgs(fn ($variant, $qty, $uri, $key, $location, $expected, $audit, $allowNegative): bool => $qty === 5 && $allowNegative === false)->andReturn(['createdAt' => 'now']);
+    $service = new ManualStockTransactionService($shopify);
+    $result = $service->process($service->prepare(manualStockLive($product, 5)), $user->id);
+
+    expect($result->status)->toBe('completed')
+        ->and($result->impacts->first()->quantity_required)->toBe(5)
+        ->and($result->impacts->first()->available_after)->toBe(-3);
+});
+
+it('blocks a deduction from zero or an already negative on-hand balance', function (int $available, int $onHand, int $quantity): void {
+    $user = inventoryAuthorizedUser();
+    $product = manualStockProduct(manualStockImport('manual-floor-'.$onHand.'-'.$quantity), 'Floor '.$onHand, 'FLOOR'.$onHand.$quantity, 910 + abs($onHand) + $quantity);
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldReceive('currentQuantities')->andReturn(manualStockLevels($available, $onHand));
+    $shopify->shouldNotReceive('decreaseOnHand');
+    $service = new ManualStockTransactionService($shopify);
+
+    expect(fn () => $service->process($service->prepare(manualStockLive($product, $quantity)), $user->id))
+        ->toThrow(RuntimeException::class, ManualStockTransaction::ON_HAND_BLOCKED);
+})->with([
+    'zero' => [0, 0, 2],
+    'already negative' => [-4, -4, 1],
+]);
+
+it('requires a new confirmation when Shopify inventory changes before submission', function (): void {
+    $user = inventoryAuthorizedUser();
+    $product = manualStockProduct(manualStockImport('manual-changed'), 'Changed Product', 'CHANGE1', 906);
+    $reads = 0;
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldReceive('currentQuantities')->andReturnUsing(function () use (&$reads) {
+        $reads++;
+
+        return manualStockLevels($reads === 1 ? 2 : 1, $reads === 1 ? 2 : 1);
+    });
+    $shopify->shouldNotReceive('decreaseOnHand');
+    $service = new ManualStockTransactionService($shopify);
+    $authorised = $service->authoriseOverride($service->prepare(manualStockLive($product, 4)), $user->id);
+
+    expect(fn () => $service->process($authorised, $user->id))->toThrow(RuntimeException::class, ManualStockTransaction::ON_HAND_BLOCKED);
+    expect($authorised->fresh()->status)->toBe('needs_attention')
+        ->and($authorised->fresh()->impacts->where('status', 'completed'))->toHaveCount(0);
+});
+
+it('clears an override when an ordered quantity changes', function (): void {
+    $user = inventoryAuthorizedUser();
+    $product = manualStockProduct(manualStockImport('manual-edit-qty'), 'Edited Product', 'EDIT1', 907);
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldReceive('currentQuantities')->andReturn(manualStockLevels(1, 1));
+    $shopify->shouldNotReceive('decreaseOnHand');
+    $service = new ManualStockTransactionService($shopify);
+    $authorised = $service->authoriseOverride($service->prepare(manualStockLive($product, 2)), $user->id);
+    $authorised->items()->first()->update(['quantity' => 3]);
+
+    expect($authorised->fresh()->inventory_override_authorised)->toBeFalse()
+        ->and($authorised->fresh()->impacts)->toHaveCount(0);
+});
+
+it('deducts combined stack component demand once and blocks it without confirmation', function (): void {
+    $user = inventoryAuthorizedUser();
+    $import = manualStockImport('manual-stack-live');
+    $component = manualStockProduct($import, 'Shared Component', 'COMPLIVE', 908);
+    $stackA = manualStockProduct($import, 'Live Stack A', 'LSTACKA', 909);
+    $stackB = manualStockProduct($import, 'Live Stack B', 'LSTACKB', 910);
+    foreach ([[$stackA, 2], [$stackB, 3]] as [$stack, $each]) {
+        NewProductDraft::create(['title' => $stack->title, 'handle' => $stack->handle, 'shopify_id' => $stack->shopify_id, 'sku' => $stack->variants()->value('sku'),
+            'bundle_product_ids' => [$component->id], 'bundle_component_quantities' => [['product_id' => $component->id, 'quantity' => $each]]]);
+    }
+    $transaction = ManualStockTransaction::create(['transaction_type' => 'direct_order', 'processing_mode' => ManualStockTransaction::MODE_PROCESS, 'recipient_name' => 'Recipient', 'transaction_date' => now()]);
+    $transaction->items()->create(['product_id' => $stackA->id, 'product_title' => $stackA->title, 'quantity' => 4]);
+    $transaction->items()->create(['product_id' => $stackB->id, 'product_title' => $stackB->title, 'quantity' => 2]);
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldReceive('currentQuantities')->andReturn(manualStockLevels(10, 10));
+    $shopify->shouldNotReceive('decreaseOnHand');
+    $service = new ManualStockTransactionService($shopify);
+    $prepared = $service->prepare($transaction);
+
+    expect($prepared->impacts)->toHaveCount(1)
+        ->and($prepared->impacts->first()->quantity_required)->toBe(14);
+    expect(fn () => $service->process($prepared, $user->id))->toThrow(RuntimeException::class, ManualStockTransaction::ON_HAND_BLOCKED);
+    expect($prepared->fresh()->impacts->where('status', 'completed'))->toHaveCount(0);
+});
+
+it('does not deduct Shopify inventory for a historical import of products that are short', function (): void {
+    $product = manualStockProduct(manualStockImport('manual-historical-short'), 'Historical Short', 'HSHORT', 911);
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldNotReceive('currentQuantities', 'decreaseOnHand');
+    $service = new ManualStockTransactionService($shopify);
+    $result = $service->process($service->prepare(historicalTransaction([[$product, 50]])));
+
+    expect($result->status)->toBe('completed')->and($result->inventory_update_status)->toBe('historical_no_adjustment');
+});
+
+it('treats a Shopify lookup failure as unverified rather than zero stock', function (): void {
+    $product = manualStockProduct(manualStockImport('manual-api-fail'), 'API Fail', 'APIFAIL', 912);
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldReceive('currentQuantities')->once()->andThrow(new RuntimeException('Shopify unavailable'));
+    $shopify->shouldNotReceive('decreaseOnHand');
+    $service = new ManualStockTransactionService($shopify);
+
+    expect(fn () => $service->prepare(manualStockLive($product, 2)))->toThrow(RuntimeException::class, 'could not be verified');
+    expect(ManualStockTransaction::query()->latest('id')->first()->impacts)->toHaveCount(0)
+        ->and(ManualStockTransaction::query()->latest('id')->first()->inventory_update_status)->toBe('unverified')
+        ->and(ManualStockTransaction::query()->latest('id')->first()->last_error)->not->toContain('0 available');
+});
+
+it('retries only the failed deduction and does not repeat a confirmed one', function (): void {
+    $import = manualStockImport('manual-retry');
+    $first = manualStockProduct($import, 'Retry First', 'RETRY1', 913);
+    $second = manualStockProduct($import, 'Retry Second', 'RETRY2', 914);
+    $transaction = ManualStockTransaction::create(['transaction_type' => 'direct_order', 'processing_mode' => ManualStockTransaction::MODE_PROCESS, 'recipient_name' => 'Recipient', 'transaction_date' => now()]);
+    foreach ([[$first, 1], [$second, 1]] as [$product, $quantity]) {
+        $transaction->items()->create(['product_id' => $product->id, 'product_title' => $product->title, 'quantity' => $quantity]);
+    }
+    $failed = false;
+    $counts = [];
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldReceive('currentQuantities')->andReturn(manualStockLevels(10, 10));
+    $shopify->shouldReceive('decreaseOnHand')->andReturnUsing(function ($variant) use (&$failed, &$counts) {
+        $counts[$variant->sku] = ($counts[$variant->sku] ?? 0) + 1;
+        if ($variant->sku === 'RETRY2' && ! $failed) {
+            $failed = true;
+            throw new RuntimeException('Shopify unavailable');
+        }
+
+        return ['createdAt' => 'now', 'changes' => [['name' => 'on_hand', 'quantityAfterChange' => 9]]];
+    });
+    $service = new ManualStockTransactionService($shopify);
+    $firstPass = $service->process($service->prepare($transaction));
+    $secondPass = $service->process($firstPass);
+
+    expect($firstPass->status)->toBe('partially_failed')
+        ->and($secondPass->status)->toBe('completed')
+        ->and($counts)->toBe(['RETRY1' => 1, 'RETRY2' => 2]);
+});
+
+it('records a confirmed deduction when the follow-up inventory read fails and does not deduct it again', function (): void {
+    $product = manualStockProduct(manualStockImport('manual-readback'), 'Readback', 'READ1', 915);
+    $reads = 0;
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldReceive('currentQuantities')->andReturnUsing(function () use (&$reads) {
+        $reads++;
+        if ($reads === 3) {
+            throw new RuntimeException('read failed');
+        }
+
+        return manualStockLevels(5, 5);
+    });
+    $shopify->shouldReceive('decreaseOnHand')->once()->andReturn(['changes' => [['name' => 'on_hand', 'quantityAfterChange' => 3]]]);
+    $service = new ManualStockTransactionService($shopify);
+    $result = $service->process($service->prepare(manualStockLive($product, 2)));
+    $again = $service->process($result);
+
+    expect($result->status)->toBe('completed')
+        ->and($result->impacts->first()->on_hand_after)->toBe(3)
+        ->and($result->impacts->first()->error_message)->toContain('could not be read back')
+        ->and($again->status)->toBe('completed');
+});
+
+it('aggregates duplicate order lines into one Shopify deduction', function (): void {
+    $product = manualStockProduct(manualStockImport('manual-duplicate-lines'), 'Duplicate Line', 'DUP1', 916);
+    $transaction = manualStockLive($product, 2);
+    $transaction->items()->create(['product_id' => $product->id, 'product_title' => $product->title, 'sku' => 'DUP1', 'quantity' => 3]);
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldReceive('currentQuantities')->andReturn(manualStockLevels(10, 10));
+    $shopify->shouldReceive('decreaseOnHand')->once()->withArgs(fn ($variant, $qty): bool => $qty === 5)->andReturn(['createdAt' => 'now']);
+    $result = (new ManualStockTransactionService($shopify))->process((new ManualStockTransactionService($shopify))->prepare($transaction));
+
+    expect($result->impacts)->toHaveCount(1)->and($result->impacts->first()->quantity_required)->toBe(5);
+});
+
+it('refuses a deduction that would make on-hand inventory negative and does not adjust available inventory', function (): void {
+    $variant = manualStockProduct(manualStockImport('manual-negative-api'), 'Negative API', 'NEGAPI', 917)->variants()->first();
+    $gateway = Mockery::mock(ShopifyGraphqlGateway::class);
+    $gateway->shouldNotReceive('graphql');
+    $service = new ShopifyInventoryAdjustmentService($gateway);
+
+    expect(fn () => $service->decreaseOnHand($variant, 5, 'gid://la-cms/ManualStockTransaction/9/Impact/9', 'negative-key', 'gid://shopify/Location/1', 2))
+        ->toThrow(RuntimeException::class, 'Cannot deduct 5');
+    expect(fn () => $service->decreaseOnHand($variant, 5, 'gid://la-cms/ManualStockTransaction/9/Impact/9', 'negative-key', 'gid://shopify/Location/1', 2, null, true))
+        ->toThrow(RuntimeException::class, 'Cannot deduct 5');
+    expect(fn () => $service->setOnHand($variant, -1, 2, 'gid://la-cms/launch', 'launch-key', 'gid://shopify/Location/1'))
+        ->toThrow(InvalidArgumentException::class, 'On-hand quantity cannot be negative.');
+});
+
+it('blocks every outstanding deduction when one aggregated line would make on-hand inventory negative', function (): void {
+    $user = inventoryAuthorizedUser();
+    $import = manualStockImport('manual-partial-negative');
+    $done = manualStockProduct($import, 'Completed Product', 'DONE1', 918);
+    $short = manualStockProduct($import, 'Negative Product', 'SHORTNEG', 919);
+    $transaction = ManualStockTransaction::create([
+        'transaction_type' => 'direct_order',
+        'processing_mode' => ManualStockTransaction::MODE_PROCESS,
+        'recipient_name' => 'Recipient',
+        'reference_number' => '23134YP',
+        'transaction_date' => now(),
+    ]);
+    $transaction->items()->create(['product_id' => $done->id, 'product_title' => $done->title, 'sku' => 'DONE1', 'quantity' => 2]);
+    $transaction->items()->create(['product_id' => $short->id, 'product_title' => $short->title, 'sku' => 'SHORTNEG', 'quantity' => 5]);
+
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldReceive('currentQuantities')->andReturnUsing(function ($variant): array {
+        return $variant->sku === 'DONE1' ? manualStockLevels(10, 10) : manualStockLevels(2, 2);
+    });
+    $shopify->shouldNotReceive('decreaseOnHand');
+    $service = new ManualStockTransactionService($shopify);
+
+    expect(fn () => $service->process($service->prepare($transaction), $user->id))
+        ->toThrow(RuntimeException::class, ManualStockTransaction::ON_HAND_BLOCKED);
+
+    $paused = $transaction->fresh(['impacts']);
+    expect($paused->status)->toBe('needs_attention')
+        ->and($paused->last_error)->toContain('SHORTNEG')
+        ->and($paused->last_error)->toContain('on hand 2')
+        ->and($paused->last_error)->toContain('requested 5')
+        ->and($paused->last_error)->toContain('shortfall 3')
+        ->and($paused->impacts->where('status', 'completed'))->toHaveCount(0)
+        ->and($paused->impacts->firstWhere('sku', 'DONE1')->status)->not->toBe('completed');
+});
+
+it('leaves a completed line unchanged when a later retry is blocked by on-hand inventory', function (): void {
+    $user = inventoryAuthorizedUser();
+    $import = manualStockImport('manual-preserve-completed');
+    $done = manualStockProduct($import, 'Completed Product', 'KEPT1', 920);
+    $short = manualStockProduct($import, 'Short Product', 'STILLSHORT', 921);
+    $transaction = ManualStockTransaction::create([
+        'transaction_type' => 'direct_order',
+        'processing_mode' => ManualStockTransaction::MODE_PROCESS,
+        'recipient_name' => 'Recipient',
+        'reference_number' => '23134YP',
+        'transaction_date' => now(),
+        'status' => 'partially_failed',
+        'inventory_update_status' => 'partial_failure',
+    ]);
+    $transaction->impacts()->create([
+        'variant_id' => $done->variants()->value('id'),
+        'sku' => 'KEPT1',
+        'product_title' => 'Completed Product',
+        'quantity_required' => 5,
+        'sources' => [],
+        'status' => 'completed',
+        'on_hand_before' => 85,
+        'on_hand_after' => 80,
+        'idempotency_key' => '633e00d2-864f-4148-bc53-937cdb1fdc5c',
+        'attempts' => 1,
+    ]);
+    $transaction->impacts()->create([
+        'variant_id' => $short->variants()->value('id'),
+        'sku' => 'STILLSHORT',
+        'product_title' => 'Short Product',
+        'quantity_required' => 105,
+        'sources' => [],
+        'status' => 'failed',
+        'on_hand_before' => 100,
+        'available_before' => 100,
+        'idempotency_key' => '31d29703-9793-43cd-b1f8-346573bac80e',
+        'attempts' => 1,
+        'shopify_location_id' => 'gid://shopify/Location/1',
+    ]);
+    $shopify = Mockery::mock(ShopifyInventoryAdjustmentService::class);
+    $shopify->shouldReceive('currentQuantities')->andReturn(manualStockLevels(100, 100));
+    $shopify->shouldNotReceive('decreaseOnHand');
+    $service = new ManualStockTransactionService($shopify);
+
+    expect(fn () => $service->process($transaction->fresh(), $user->id))
+        ->toThrow(RuntimeException::class, ManualStockTransaction::ON_HAND_BLOCKED);
+
+    $paused = $transaction->fresh(['impacts']);
+    expect($paused->status)->toBe('needs_attention')
+        ->and($paused->impacts->firstWhere('sku', 'KEPT1')->status)->toBe('completed')
+        ->and($paused->impacts->firstWhere('sku', 'KEPT1')->on_hand_after)->toBe(80)
+        ->and($paused->impacts->firstWhere('sku', 'KEPT1')->idempotency_key)->toBe('633e00d2-864f-4148-bc53-937cdb1fdc5c')
+        ->and($paused->impacts->firstWhere('sku', 'STILLSHORT')->status)->not->toBe('completed');
 });

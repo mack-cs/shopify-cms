@@ -26,6 +26,7 @@ final class InventoryAuditContext
         public readonly ?string $referenceDocumentUri = null,
         public readonly ?string $relatedType = null,
         public readonly ?int $relatedId = null,
+        public readonly ?int $compareAvailable = null,
     ) {}
 
     /**
@@ -55,6 +56,7 @@ final class InventoryAuditContext
             'referenceDocumentUri' => $this->referenceDocumentUri,
             'relatedType' => $this->relatedType,
             'relatedId' => $this->relatedId,
+            'compareAvailable' => $this->compareAvailable,
         ];
 
         foreach ($defaults as $key => $value) {

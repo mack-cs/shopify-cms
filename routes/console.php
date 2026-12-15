@@ -8,8 +8,10 @@ use App\Jobs\Shopify\RunDailyShopifyPipeline;
 use App\Jobs\Shopify\RunHistoricalShopifyOrdersImport;
 use App\Jobs\Shopify\RunShopifyOrdersBackfill;
 use App\Jobs\Shopify\StartShopifyInventoryBulkExport;
+use App\Jobs\SyncIncomingStockTrackerJob;
 use App\Models\NewProductDraftAssignment;
 use App\Models\PrepopulationRule;
+use App\Models\ProcurementSupplierReceipt;
 use App\Models\ShopifyAudit;
 use App\Models\ShopifyStackOrderEvent;
 use App\Models\ShopifySyncRun;
@@ -22,9 +24,11 @@ use App\Services\DropdownCollectionMatrixExporter;
 use App\Services\DuplicateSkuReminderService;
 use App\Services\EngravedBeads\EngravedBeadRecalculation;
 use App\Services\GoogleSearchConsoleClient;
+use App\Services\GoogleSheets\StyleEditReferenceSync;
 use App\Services\ImageAltTextExportService;
 use App\Services\InventoryLevelReconciliation;
 use App\Services\MaintenanceTaskNotificationService;
+use App\Services\ManualStockTransactionService;
 use App\Services\NewProductDraftAssignmentService;
 use App\Services\PrepopulationRuleImportService;
 use App\Services\Procurement\PendingSupplierReceiptPushReminderService;
@@ -33,6 +37,8 @@ use App\Services\Procurement\SupplierReceiptService;
 use App\Services\SearchConsoleCsvImporter;
 use App\Services\SearchConsoleMetricImportService;
 use App\Services\Shopify\CollectionOrderCsv;
+use App\Services\Shopify\InventoryPipelineHealthCheck;
+use App\Services\Shopify\InventoryPipelineNotifications;
 use App\Services\Shopify\StackOrderLineMapper;
 use App\Services\Shopify\StackOrderReservationService;
 use App\Services\Shopify\StackReservationStaleAlertService;
@@ -43,6 +49,7 @@ use App\Services\SiteAudit\SitemapDiscoveryService;
 use App\Services\StackBundleSellabilityService;
 use App\Services\StackSellabilityShopifyPushService;
 use App\Services\StackSellabilitySlackNotifier;
+use App\Services\StyleEditSelection;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Artisan;
@@ -73,7 +80,7 @@ Artisan::command('shopify:reorder-collections {csv : Path to the collection orde
         }
 
         return 0;
-    } catch (CsvException | \RuntimeException $error) {
+    } catch (CsvException|RuntimeException $error) {
         $this->error($error->getMessage());
 
         return 1;
@@ -741,8 +748,8 @@ Schedule::command('shopify:alert-stale-stack-reservations')
     ->when(fn () => ! config('inventory_monitor.enabled'));
 
 Artisan::command('shopify:inventory-health {--live-audit : Include the existing read-only Shopify leftover audit}', function (
-    \App\Services\Shopify\InventoryPipelineHealthCheck $health,
-    \App\Services\Shopify\InventoryPipelineNotifications $notifications,
+    InventoryPipelineHealthCheck $health,
+    InventoryPipelineNotifications $notifications,
 ): int {
     if (! config('inventory_monitor.enabled')) {
         $this->info('Inventory monitoring is disabled.');
@@ -753,7 +760,7 @@ Artisan::command('shopify:inventory-health {--live-audit : Include the existing 
     try {
         $health->scan((bool) $this->option('live-audit'));
         $notifications->observe('health_check_failed', 'monitor', $this->option('live-audit') ? 'live' : 'local', false);
-    } catch (\Throwable $error) {
+    } catch (Throwable $error) {
         $failed = true;
         report($error);
         $notifications->observe('health_check_failed', 'monitor', $this->option('live-audit') ? 'live' : 'local', true,
@@ -764,6 +771,9 @@ Artisan::command('shopify:inventory-health {--live-audit : Include the existing 
 
     return $failed || $delivery['failed'] > 0 ? self::FAILURE : self::SUCCESS;
 })->purpose('Observe inventory pipeline health and deliver durable alerts without processing inventory jobs.');
+
+Schedule::call(fn () => app(ManualStockTransactionService::class)->recoverStaleTransactions())
+    ->everyMinute()->name('manual-stock-resume-stale')->withoutOverlapping();
 
 Schedule::command('shopify:inventory-health')->everyMinute()->runInBackground()->withoutOverlapping(10)->onOneServer()
     ->appendOutputTo(storage_path('logs/inventory-pipeline-monitor.log'))
@@ -879,7 +889,7 @@ Artisan::command('procurement:sync-incoming-stock-tracker {--retry= : Retry a bl
         return 0;
     }
 
-    $receipts = \App\Models\ProcurementSupplierReceipt::query()
+    $receipts = ProcurementSupplierReceipt::query()
         ->where('status', 'succeeded')->where('post_process_status', 'completed');
     if ($this->option('retry') !== null && $this->option('resync') !== null) {
         $this->error('Use either --retry or --resync.');
@@ -910,7 +920,7 @@ Artisan::command('procurement:sync-incoming-stock-tracker {--retry= : Retry a bl
     $receipts->whereIn('incoming_tracker_status', ['pending', 'retrying'])->select('id')
         ->chunkById(100, function ($batch): void {
             foreach ($batch as $receipt) {
-                \App\Jobs\SyncIncomingStockTrackerJob::dispatch((int) $receipt->id);
+                SyncIncomingStockTrackerJob::dispatch((int) $receipt->id);
             }
         });
 
@@ -924,14 +934,14 @@ Schedule::command('procurement:sync-incoming-stock-tracker')
     ->when(fn (): bool => (bool) config('google_sheets.incoming_stock_tracker_enabled'));
 
 Artisan::command('stse:sync-reference', function (): int {
-    app(\App\Services\GoogleSheets\StyleEditReferenceSync::class)->sync();
+    app(StyleEditReferenceSync::class)->sync();
     $this->info('Style Edit reference is up to date.');
 
     return 0;
 })->purpose('Reconcile the New In Style Edit dropdown reference with discovered Shopify tags');
 
 Schedule::command('stse:sync-reference')->everyFiveMinutes()->withoutOverlapping(5)
-    ->when(fn (): bool => \App\Services\StyleEditSelection::enabled());
+    ->when(fn (): bool => StyleEditSelection::enabled());
 
 Schedule::command('procurement:remind-pending-receipt-pushes')
     ->everyFiveMinutes()

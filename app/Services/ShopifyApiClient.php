@@ -4,6 +4,8 @@ namespace App\Services;
 
 use App\Contracts\ShopifyGraphqlGateway;
 use App\Services\EngravedBeads\EngravedBeadMutationGuard;
+use App\Services\Shopify\ShopifyRateLimitException;
+use App\Services\Shopify\ShopifyUncertainMutationException;
 use Illuminate\Support\Facades\Http;
 
 final class ShopifyApiClient implements ShopifyGraphqlGateway
@@ -86,12 +88,12 @@ final class ShopifyApiClient implements ShopifyGraphqlGateway
             $mutation = preg_match('/^\s*mutation\b/', $query) === 1;
             // An HTTP 429 does not prove the mutation was rejected before execution.
             if ($mutation && $response->status() === 429) {
-                throw new \RuntimeException('Shopify mutation outcome is uncertain; automatic replay was blocked. Reconcile the recorded operation before retrying.');
+                throw new ShopifyUncertainMutationException;
             }
             if ($mutation
                 && $this->isThrottledResponse($response->status(), $rawPayload)
                 && (! empty($rawPayload['data']) || data_get($rawPayload, 'extensions.cost.actualQueryCost') !== null)) {
-                throw new \RuntimeException('Shopify mutation outcome is uncertain; automatic replay was blocked. Reconcile the recorded operation before retrying.');
+                throw new ShopifyUncertainMutationException;
             }
             // Image writes have durable reconciliation state. Even a throttle
             // response must return to that workflow rather than replaying here.
@@ -100,7 +102,7 @@ final class ShopifyApiClient implements ShopifyGraphqlGateway
                 throw new \RuntimeException('Shopify image mutation outcome requires reconciliation; automatic replay was blocked.');
             }
             $payload = $this->discardFalseThrottleErrors($rawPayload);
-            if ($this->isThrottledResponse($response->status(), $payload) && $attempt < 4) {
+            if ($this->isThrottledResponse($response->status(), $payload)) {
                 $delay = $this->throttleDelayMilliseconds($payload, $attempt);
                 $retryAfter = $response->header('Retry-After');
                 if ($retryAfter !== null) {
@@ -109,22 +111,21 @@ final class ShopifyApiClient implements ShopifyGraphqlGateway
                         : max(0, (strtotime($retryAfter) ?: time()) - time());
                     $delay = max($delay, (int) ceil($retrySeconds * 1000));
                 }
-                logger()->warning('Shopify GraphQL request throttled; retrying', [
-                    'attempt' => $attempt,
-                    'delay_ms' => $delay,
-                    'cost' => data_get($payload, 'extensions.cost'),
-                ]);
-                usleep($delay * 1000);
+                if ($attempt < 4) {
+                    logger()->warning('Shopify GraphQL request throttled; retrying', [
+                        'attempt' => $attempt,
+                        'delay_ms' => $delay,
+                        'cost' => data_get($payload, 'extensions.cost'),
+                    ]);
+                    usleep($delay * 1000);
 
-                continue;
-            }
-
-            if ($this->isThrottledResponse($response->status(), $payload)) {
+                    continue;
+                }
                 logger()->error('Shopify GraphQL request remained throttled after retries', [
                     'attempt' => $attempt,
                     'cost' => data_get($payload, 'extensions.cost'),
                 ]);
-                throw new \RuntimeException('Shopify is rate limiting requests. Some changes may still be pending; please retry shortly.');
+                throw new ShopifyRateLimitException(max(1, (int) ceil($delay / 1000)));
             }
 
             if (! $response->successful()) {
@@ -147,7 +148,7 @@ final class ShopifyApiClient implements ShopifyGraphqlGateway
             return $payload['data'] ?? [];
         }
 
-        throw new \RuntimeException('Shopify GraphQL request remained throttled after four attempts.');
+        throw new ShopifyRateLimitException(5, 'Shopify GraphQL request remained throttled after four attempts.');
     }
 
     /**
