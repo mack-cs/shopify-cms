@@ -72,6 +72,21 @@ it('flags a ready stack with a Shopify or CMS stock mismatch without changing in
     'available parent with stale CMS zero' => [true, 'Ready · CMS shows zero'],
 ]);
 
+it('reports the Shopify sale risk when an understocked stack is still purchasable', function (): void {
+    $records = createInventoryWebhookStackRecords(componentQty: 0, stackTracked: false, stackQty: null);
+    $shopify = fakeStackReconciliationShopify($records, componentQty: 0, stackTracked: false);
+    $shopify->reportAvailableForSale = true;
+    Mail::shouldReceive('raw')->never();
+
+    (new CheckShopifyStackInventory)->handle(app(StackInventoryAuditService::class));
+    $row = cache(CheckShopifyStackInventory::RESULT_KEY)['rows'][$records['draft']->id];
+
+    expect($row['status'])->toBe('Understocked · Shopify available')
+        ->and($row['parent']['available_for_sale'])->toBeTrue()
+        ->and($row['components'][1]['ready'])->toBeFalse()
+        ->and($shopify->mutations)->toBe([]);
+});
+
 it('does not write or email when a ready stack is already untracked', function (): void {
     $records = createInventoryWebhookStackRecords(componentQty: 5, stackTracked: false, stackQty: null);
     $shopify = fakeStackReconciliationShopify($records, componentQty: 5, stackTracked: false);

@@ -1,6 +1,7 @@
 <?php
 
 use App\Filament\Resources\StackInventoryResource\Pages\ListStackInventories;
+use App\Jobs\CheckShopifyStackInventory;
 use App\Models\Import;
 use App\Models\NewProductDraft;
 use App\Models\Product;
@@ -8,6 +9,8 @@ use App\Models\User;
 use App\Models\Variant;
 use App\Services\StackInventoryAuditService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Queue;
 use Livewire\Livewire;
 
 uses(RefreshDatabase::class);
@@ -44,6 +47,7 @@ it('shows stack component available and on hand inventory', function (): void {
     ]));
 
     $this->actingAs($user);
+    Queue::fake();
 
     Livewire::test(ListStackInventories::class)
         ->assertCanSeeTableRecords([$stack])
@@ -52,7 +56,39 @@ it('shows stack component available and on hand inventory', function (): void {
         ->assertSee('Gold Bracelet')
         ->assertSee('BRACELET-001')
         ->assertSee('Ready')
+        ->assertSee('Checking Shopify')
         ->assertSee('11');
+    Queue::assertPushed(CheckShopifyStackInventory::class, 1);
+
+    Cache::forget(CheckShopifyStackInventory::PENDING_KEY);
+    (new \Illuminate\Bus\UniqueLock(Cache::store()))->release(new CheckShopifyStackInventory);
+    Cache::put(CheckShopifyStackInventory::RESULT_KEY, [
+        'checked_at' => now()->subMinutes(16)->toIso8601String(),
+        'rows' => [$stack->id => [
+            'status' => 'Ready Â· Shopify unavailable',
+            'reason' => 'Shopify reports the stack unavailable.',
+            'parent' => [
+                'observed_at' => now()->subMinutes(16)->toIso8601String(),
+                'available_for_sale' => false,
+                'tracked' => true,
+                'available_quantity' => 0,
+                'inventory_policy' => 'deny',
+            ],
+        ]],
+    ]);
+    \Illuminate\Support\Once::flush();
+    Livewire::test(ListStackInventories::class)->assertSee('Stale · was unavailable');
+    Queue::assertPushed(CheckShopifyStackInventory::class, 2);
+    $report = Cache::get(CheckShopifyStackInventory::RESULT_KEY);
+    $report['checked_at'] = now()->toIso8601String();
+    $report['rows'][$stack->id]['parent']['observed_at'] = $report['checked_at'];
+    Cache::put(CheckShopifyStackInventory::RESULT_KEY, $report);
+    Cache::forget(CheckShopifyStackInventory::PENDING_KEY);
+    \Illuminate\Support\Once::flush();
+    Livewire::test(ListStackInventories::class)
+        ->assertSee('Unavailable for sale')
+        ->assertSee('Ready');
+    Queue::assertPushed(CheckShopifyStackInventory::class, 2);
 
     $page = Livewire::test(ListStackInventories::class)
         ->assertActionExists('exportCsv')

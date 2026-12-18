@@ -18,6 +18,9 @@ use Illuminate\Support\Facades\Cache;
 final class StackInventoryResource extends Resource
 {
     private const STOCK_MISMATCHES = [
+        'Understocked · Shopify available',
+        'Understocked · Shopify inventory mismatch',
+        'Ready · Shopify inventory tracked',
         'Ready · Shopify unavailable',
         'Ready · CMS shows zero',
         'Ready · Shopify shows zero',
@@ -49,7 +52,7 @@ final class StackInventoryResource extends Resource
             ->modifyQueryUsing(fn (Builder $query): Builder => $query
                 ->whereNotNull('bundle_product_ids'))
             ->defaultSort('title')
-            ->poll(fn (): ?string => Cache::has(CheckShopifyStackInventory::PENDING_KEY) ? '10s' : null)
+            ->poll(fn (): string => Cache::has(CheckShopifyStackInventory::PENDING_KEY) ? '10s' : '60s')
             ->paginated([25, 50, 100])
             ->columns([
                 TextColumn::make('title')
@@ -62,8 +65,31 @@ final class StackInventoryResource extends Resource
                     ->searchable()
                     ->sortable()
                     ->placeholder('No SKU'),
+                TextColumn::make('shopify_sellability')
+                    ->label('Shopify Sellability')
+                    ->state(fn (NewProductDraft $record): string => self::shopifySellability($record))
+                    ->description(function (NewProductDraft $record): ?string {
+                        $parent = self::shopifyRow($record)['parent'] ?? [];
+                        $time = $parent['observed_at'] ?? null;
+                        if ($time === null) {
+                            return $parent['error'] ?? null;
+                        }
+                        $observed = \Illuminate\Support\Carbon::parse($time)->timezone(config('app.timezone'));
+                        $stock = $parent['tracked']
+                            ? ($parent['available_quantity'] ?? 'Unknown').' available · '.strtoupper($parent['inventory_policy'] ?: 'unknown policy')
+                            : 'Inventory not tracked';
+
+                        return ucfirst(strtolower($parent['product_status'] ?? 'unknown status')).' · '.$stock.' · Checked '.$observed->format('d/m/Y H:i');
+                    })
+                    ->badge()
+                    ->color(fn (string $state): string => match ($state) {
+                        'Available for sale' => 'success',
+                        'Unavailable for sale' => 'danger',
+                        default => 'warning',
+                    })
+                    ->wrap(),
                 TextColumn::make('stack_health')
-                    ->label('Stack Status')
+                    ->label('CMS Component Readiness')
                     ->state(fn (NewProductDraft $record): string => self::audit()->health($record)['status'])
                     ->description(fn (NewProductDraft $record): ?string => self::audit()->health($record)['reason'])
                     ->badge()
@@ -74,7 +100,7 @@ final class StackInventoryResource extends Resource
                     })
                     ->wrap(),
                 TextColumn::make('shopify_stock_check')
-                    ->label('Shopify Check')
+                    ->label('Shopify Inventory Audit')
                     ->state(fn (NewProductDraft $record): ?string => self::shopifyRow($record)['status'] ?? null)
                     ->description(function (NewProductDraft $record): ?string {
                         $row = self::shopifyRow($record);
@@ -105,7 +131,7 @@ final class StackInventoryResource extends Resource
             ])
             ->filters([
                 Filter::make('ready_stock_mismatch')
-                    ->label('Ready stacks with stock mismatches')
+                    ->label('Shopify stock mismatches')
                     ->query(fn (Builder $query): Builder => $query->whereKey(collect(self::shopifyReport()['rows'] ?? [])
                         ->filter(fn (array $row): bool => in_array($row['status'], self::STOCK_MISMATCHES, true))
                         ->keys()->all())),
@@ -241,5 +267,19 @@ final class StackInventoryResource extends Resource
     private static function shopifyRow(NewProductDraft $record): array
     {
         return self::shopifyReport()['rows'][$record->id] ?? [];
+    }
+
+    private static function shopifySellability(NewProductDraft $record): string
+    {
+        $parent = self::shopifyRow($record)['parent'] ?? [];
+        $available = $parent['available_for_sale'] ?? null;
+        if (!is_bool($available) || empty($parent['observed_at'])) {
+            return Cache::has(CheckShopifyStackInventory::PENDING_KEY) ? 'Checking Shopify' : 'Unverified';
+        }
+        if (\Illuminate\Support\Carbon::parse($parent['observed_at'])->lt(now()->subMinutes(CheckShopifyStackInventory::FRESH_MINUTES))) {
+            return $available ? 'Stale · was available' : 'Stale · was unavailable';
+        }
+
+        return $available ? 'Available for sale' : 'Unavailable for sale';
     }
 }

@@ -41,7 +41,17 @@ final class StackInventoryAuditService
         $status = 'Unable to verify';
         $reason = $live['error'] ?? ($unknown['error'] ?? 'No components configured.');
 
-        if ($blocked) {
+        if (isset($live['error'])) {
+            $reason = $live['error'];
+        } elseif ($blocked && $live['available_for_sale'] === true) {
+            $status = 'Understocked · Shopify available';
+            $available = $blocked['available_quantity'] ?? 'unknown';
+            $reason = "{$blocked['title']} has {$available} available and needs {$blocked['quantity_per_stack']} per stack. Shopify still reports the stack available for sale.";
+        } elseif ($blocked && ($live['tracked'] !== true || $live['inventory_policy'] !== 'deny'
+            || $live['available_quantity'] !== 0 || $live['has_nonzero_location_stock'])) {
+            $status = 'Understocked · Shopify inventory mismatch';
+            $reason = 'Shopify should track the stack at zero available per location with policy DENY.';
+        } elseif ($blocked) {
             $status = 'Component unavailable';
             $available = $blocked['available_quantity'] ?? 'unknown';
             $reason = "{$blocked['title']} · Shopify status {$blocked['product_status']} · {$available} available · {$blocked['quantity_per_stack']} needed";
@@ -57,6 +67,9 @@ final class StackInventoryAuditService
             } elseif ($live['tracked'] === true && $live['available_quantity'] <= 0) {
                 $status = 'Ready · Shopify shows zero';
                 $reason = 'Shopify reports the stack as available for sale with no available parent stock.';
+            } elseif ($live['tracked'] === true) {
+                $status = 'Ready · Shopify inventory tracked';
+                $reason = 'Components are available. Shopify still tracks the parent stack inventory.';
             } elseif ($this->health($stack)['status'] === 'Out of stock') {
                 $status = 'Ready · CMS shows out of stock';
                 $reason = 'Shopify reports the parent and its components as available. The CMS component status is out of stock.';
@@ -78,7 +91,7 @@ final class StackInventoryAuditService
 
         if (! array_key_exists($product->id, $this->shopifyObservations)) {
             try {
-                $observed = app(ProductInventorySyncService::class)->observeVariantInventory($product, $variant);
+                $observed = app(ProductInventorySyncService::class)->observeVariantInventory($product, $variant, true);
                 $this->shopifyObservations[$product->id] = filled($observed['product_status']) ? $observed
                     : ['error' => 'Shopify did not return the product status.'];
             } catch (\Exception $exception) {

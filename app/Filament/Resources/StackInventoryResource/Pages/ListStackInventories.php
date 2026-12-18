@@ -16,6 +16,22 @@ final class ListStackInventories extends ListRecords
 {
     protected static string $resource = StackInventoryResource::class;
 
+    public function mount(): void
+    {
+        parent::mount();
+
+        $checkedAt = StackInventoryResource::shopifyReport()['checked_at'] ?? null;
+        if (($checkedAt === null || \Illuminate\Support\Carbon::parse($checkedAt)->lt(now()->subMinutes(CheckShopifyStackInventory::FRESH_MINUTES)))
+            && !Cache::has(CheckShopifyStackInventory::ERROR_KEY)) {
+            try {
+                $this->queueShopifyCheck();
+            } catch (\Throwable $exception) {
+                report($exception);
+                Cache::put(CheckShopifyStackInventory::ERROR_KEY, true, now()->addMinutes(2));
+            }
+        }
+    }
+
     protected function getHeaderActions(): array
     {
         return [
@@ -25,25 +41,33 @@ final class ListStackInventories extends ListRecords
                 ->disabled(fn (): bool => Cache::has(CheckShopifyStackInventory::PENDING_KEY))
                 ->action(function (): void {
                     $this->authorizeAccess();
-                    if (!Cache::add(CheckShopifyStackInventory::PENDING_KEY, true, now()->addHour())) {
-                        return;
+                    if ($this->queueShopifyCheck()) {
+                        Notification::make()->title('Shopify stock check queued')->success()->send();
                     }
-
-                    Cache::forget(CheckShopifyStackInventory::ERROR_KEY);
-                    try {
-                        CheckShopifyStackInventory::dispatch();
-                    } catch (\Throwable $exception) {
-                        Cache::forget(CheckShopifyStackInventory::PENDING_KEY);
-                        throw $exception;
-                    }
-
-                    Notification::make()->title('Shopify stock check queued')->success()->send();
                 }),
             Action::make('exportCsv')
                 ->label('Export CSV')
                 ->icon('heroicon-o-arrow-down-tray')
                 ->action(fn (): StreamedResponse => $this->exportCsv()),
         ];
+    }
+
+    private function queueShopifyCheck(): bool
+    {
+        $this->authorizeAccess();
+        if (!Cache::add(CheckShopifyStackInventory::PENDING_KEY, true, now()->addHour())) {
+            return false;
+        }
+
+        Cache::forget(CheckShopifyStackInventory::ERROR_KEY);
+        try {
+            CheckShopifyStackInventory::dispatch();
+        } catch (\Throwable $exception) {
+            Cache::forget(CheckShopifyStackInventory::PENDING_KEY);
+            throw $exception;
+        }
+
+        return true;
     }
 
     public function exportCsv(): StreamedResponse
@@ -85,7 +109,7 @@ final class ListStackInventories extends ListRecords
         $checkedAt = StackInventoryResource::shopifyReport()['checked_at'] ?? null;
         $result = $checkedAt
             ? 'Latest Shopify check: '.\Illuminate\Support\Carbon::parse($checkedAt)->timezone(config('app.timezone'))->format('d/m/Y H:i').'.'
-            : 'Component quantities are from the latest Shopify inventory sync.';
+            : 'Shopify sellability appears after the first check. Component stock columns show the last CMS sync.';
 
         return match (true) {
             Cache::has(CheckShopifyStackInventory::PENDING_KEY) => 'Checking Shopify in the background. '.$result,

@@ -18,6 +18,7 @@ final class CheckShopifyStackInventory implements ShouldQueue, ShouldBeUnique
     public const RESULT_KEY = 'stack-inventory:shopify-check';
     public const PENDING_KEY = 'stack-inventory:shopify-check-pending';
     public const ERROR_KEY = 'stack-inventory:shopify-check-error';
+    public const FRESH_MINUTES = 15;
 
     public int $timeout = 1800;
 
@@ -43,7 +44,7 @@ final class CheckShopifyStackInventory implements ShouldQueue, ShouldBeUnique
 
     public function failed(Throwable $exception): void
     {
-        Cache::put(self::ERROR_KEY, true, now()->addDay());
+        Cache::put(self::ERROR_KEY, true, now()->addMinutes(2));
         Cache::forget(self::PENDING_KEY);
     }
 }
