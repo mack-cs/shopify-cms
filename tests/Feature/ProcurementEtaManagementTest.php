@@ -306,34 +306,31 @@ it('rejects a past or blank eta and a stale line', function (): void {
         ->and($line->fresh()->eta_date->toDateString())->toBe('2026-12-10');
 });
 
-it('copies an overdue saved eta across the purchase order and still rejects a new past date', function (): void {
+it('asks for a new eta before updating every outstanding line on the purchase order', function (): void {
     $manager = etaDeskManager();
     $first = etaDeskLine('ETA-OVERDUE-A', 'PO-OVERDUE', '2026-08-28');
     $second = etaDeskOrderLine(etaDeskVariant('ETA-OVERDUE-B'), 'PO-OVERDUE', '2026-09-04');
     $this->actingAs($manager);
 
     Livewire::test(ProcurementEtaManagement::class)
-        ->call('requestWholeOrder', $first->id, '2026-08-28', etaDeskToken($first))
-        ->assertSet('pending.action', 'eta')
-        ->assertSet('pending.date', '2026-08-28')
-        ->assertSee('28/08/2026')
-        ->call('confirmPending');
+        ->call('requestWholeOrder', $first->id)
+        ->assertSet('pending.whole_order', true)
+        ->assertSet('pending.date', '')
+        ->assertSee('New ETA for this purchase order')
+        ->set('wholeOrderDate', '28/08/2026')
+        ->call('confirmPending')
+        ->assertSet('pending.whole_order', true);
 
     expect($first->fresh()->eta_date->toDateString())->toBe('2026-08-28')
-        ->and($second->fresh()->eta_date->toDateString())->toBe('2026-08-28');
+        ->and($second->fresh()->eta_date->toDateString())->toBe('2026-09-04');
 
-    $rejected = app(ProcurementEtaManagementService::class)->updateEta(
-        $manager,
-        [$first->id],
-        '2026-08-01',
-        [$first->id => etaDeskToken($first->fresh())],
-        confirmed: true,
-        expandToOrder: true,
-    );
+    Livewire::test(ProcurementEtaManagement::class)
+        ->call('requestWholeOrder', $first->id)
+        ->call('confirmPending', '15/01/2027')
+        ->assertSet('pending', null);
 
-    expect($rejected['saved'])->toBeFalse()
-        ->and($rejected['message'])->toContain('cannot be in the past')
-        ->and($second->fresh()->eta_date->toDateString())->toBe('2026-08-28');
+    expect($first->fresh()->eta_date->toDateString())->toBe('2027-01-15')
+        ->and($second->fresh()->eta_date->toDateString())->toBe('2027-01-15');
 });
 
 it('cancels outstanding quantity without stock, receipt or sibling changes', function (): void {
@@ -840,9 +837,9 @@ it('confirms a multi-product eta from the page before saving', function (): void
     $this->actingAs($manager);
 
     Livewire::test(ProcurementEtaManagement::class)
-        ->call('requestWholeOrder', $first->id, '2027-07-01', etaDeskToken($first))
+        ->call('requestWholeOrder', $first->id)
         ->assertSet('pending.action', 'eta')
-        ->call('confirmPending');
+        ->call('confirmPending', '01/07/2027');
 
     expect($first->fresh()->eta_date->toDateString())->toBe('2027-07-01')
         ->and($second->fresh()->eta_date->toDateString())->toBe('2027-07-01')

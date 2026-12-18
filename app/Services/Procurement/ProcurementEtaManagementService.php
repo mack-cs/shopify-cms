@@ -34,7 +34,7 @@ final class ProcurementEtaManagementService
     public function updateEta(User $user, array $lineIds, string $date, array $expectedUpdatedAt, bool $confirmed, bool $expandToOrder, bool $copySavedDate = false): array
     {
         $this->assertUser($user);
-        $copyingSavedDate = $expandToOrder || $copySavedDate;
+        $copyingSavedDate = $copySavedDate;
         try {
             $date = $this->attentionDate($date, $copyingSavedDate);
             $lines = $this->lockedTargets($lineIds, $expandToOrder);
@@ -47,7 +47,7 @@ final class ProcurementEtaManagementService
 
         $changed = $lines->filter(fn (ProcurementSupplierOrderLine $line): bool => $line->eta_date?->format('Y-m-d') !== $date)->values();
         if ($changed->isEmpty()) {
-            return $this->result(true, false, 'Those ETAs are already set. Shopify was not contacted.', null, false);
+            return $this->result(true, false, 'Every listed line already has that ETA. Enter a different date to update them. Shopify was not contacted.', null, false);
         }
         if ($lines->count() > 1 && ! $confirmed) {
             return $this->preview('eta', $lines, $date, $expandToOrder);

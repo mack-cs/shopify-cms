@@ -50,10 +50,15 @@
         .eta-pill.upcoming { background: #dbeafe; color: #1e3a8a; }
         .eta-pill.active { background: #dcfce7; color: #14532d; }
         .eta-pill.draft { background: #e0e7ff; color: #312e81; }
-        .eta-date { display: inline-flex; align-items: center; gap: 2px; min-height: 26px; }
+        .eta-date { display: inline-flex; align-items: center; gap: 4px; min-height: 26px; position: relative; }
         .eta-date-text { width: 6.5rem; height: 26px; padding: 0 4px; font-size: 12px; border: 1px solid #d6d3d1; border-radius: 4px; background: #fff; }
         .eta-date-native { width: 22px; height: 26px; padding: 0; border: 0; background: transparent; cursor: pointer; }
         .eta-date-native::-webkit-datetime-edit, .eta-date-native::-webkit-inner-spin-button { display: none; }
+        .eta-calendar { width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 1px solid #d6d3d1; border-radius: 4px; background: #fff; color: #44403c; cursor: pointer; }
+        .eta-calendar svg { width: 16px; height: 16px; display: block; }
+        .eta-date-picker { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+        .eta-confirm .eta-date-text, .eta-bulk .eta-date-text { width: 6.5rem; height: 26px; padding: 0 6px; }
+        .eta-confirm button.eta-calendar, .eta-bulk button.eta-calendar { width: 26px; height: 26px; padding: 0; background: #fff; border-color: #d6d3d1; color: #44403c; }
         .eta-saving { font-size: 10px; color: #57534e; white-space: nowrap; }
         .eta-menu { position: relative; }
         .eta-menu-button { width: 28px; height: 26px; border: 1px solid #d6d3d1; background: #fff; border-radius: 4px; cursor: pointer; font-size: 16px; line-height: 1; }
@@ -62,7 +67,7 @@
         .eta-menu-list button:hover { background: #fafaf9; }
         .eta-bulk button, .eta-confirm button { border: 1px solid #d6d3d1; background: #fff; border-radius: 6px; padding: 4px 8px; font-size: 12px; cursor: pointer; }
         .eta-bulk button.primary, .eta-confirm button.primary { background: #b45309; border-color: #b45309; color: #fff; }
-        .eta-bulk button:disabled { opacity: .45; cursor: not-allowed; }
+        .eta-bulk button:disabled, .eta-confirm button:disabled { opacity: .45; cursor: not-allowed; }
         .eta-confirm { border: 1px solid #fdba74; background: #fff7ed; border-radius: 8px; padding: 10px; display: grid; gap: 8px; }
         .eta-confirm table { width: 100%; border-collapse: collapse; font-size: 12px; background: #fff; }
         .eta-confirm th, .eta-confirm td { border-bottom: 1px solid #f5f5f4; padding: 4px 6px; text-align: left; }
@@ -73,7 +78,7 @@
     <div class="eta-wrap">
         <p class="eta-note">
             Choosing a complete date saves that purchase-order line. Dates are shown as DD/MM/YYYY.
-            Select lines to give them one ETA, then use Update selected. Update whole PO applies the line’s saved ETA to every outstanding Active or Draft product on that order.
+            Select lines to give them one ETA, then use Update selected. Update whole PO asks for one new ETA and applies it to every outstanding Active or Draft product on that order.
             Close PO lists every outstanding line, including archived products, before anything is cancelled.
             @unless ($this->syncEnabled())
                 Shopify Next ETA synchronisation is turned off, so a saved date is not marked as synchronised.
@@ -91,12 +96,38 @@
         </div>
 
         @if (is_array($pending))
-            <div class="eta-confirm">
+            @php
+                $wholeOrder = (bool) ($pending['whole_order'] ?? false);
+            @endphp
+            <div class="eta-confirm" @if ($wholeOrder) x-data="{ eta: '' }" @endif>
                 <strong>
-                    {{ $pending['action'] === 'eta' ? 'Confirm the ETA change' : ($pending['action'] === 'close' ? 'Confirm purchase order closure' : 'Confirm outstanding cancellation') }}
+                    {{ $pending['action'] === 'eta' ? ($wholeOrder ? 'Update the whole purchase order' : 'Confirm the ETA change') : ($pending['action'] === 'close' ? 'Confirm purchase order closure' : 'Confirm outstanding cancellation') }}
                     — {{ count($pending['rows']) }} order {{ count($pending['rows']) === 1 ? 'line' : 'lines' }}
                 </strong>
                 <p class="eta-note">{{ $pending['message'] ?? '' }}</p>
+                @if ($wholeOrder)
+                    <label>
+                        New ETA for this purchase order
+                        <span class="eta-date">
+                            <input type="text" class="eta-date-text" x-model="eta" maxlength="10" placeholder="DD/MM/YYYY" autocomplete="off" aria-label="New ETA for this purchase order">
+                            <button type="button" class="eta-calendar" aria-label="Open calendar for this purchase order"
+                                x-on:click="
+                                    const parts = (eta || '').trim().split('/');
+                                    if (parts.length === 3 && parts[2].length === 4) $refs.picker.value = parts[2] + '-' + parts[1] + '-' + parts[0];
+                                    if ($refs.picker.showPicker) { $refs.picker.showPicker(); } else { $refs.picker.click(); }
+                                ">
+                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true">
+                                    <path stroke-linecap="round" stroke-linejoin="round" d="M6.75 3v2.25M17.25 3v2.25M3.75 8.25h16.5M4.5 5.25h15a1.5 1.5 0 0 1 1.5 1.5v12a1.5 1.5 0 0 1-1.5 1.5h-15a1.5 1.5 0 0 1-1.5-1.5v-12a1.5 1.5 0 0 1 1.5-1.5Z" />
+                                </svg>
+                            </button>
+                            <input x-ref="picker" type="date" class="eta-date-picker" tabindex="-1" min="{{ $today }}" aria-hidden="true"
+                                x-on:change="
+                                    const parts = ($event.target.value || '').split('-');
+                                    if (parts.length === 3 && parts[0].length === 4) eta = parts[2] + '/' + parts[1] + '/' + parts[0];
+                                ">
+                        </span>
+                    </label>
+                @endif
                 <table>
                     <thead>
                         <tr>
@@ -121,7 +152,13 @@
                                 <td class="eta-num">{{ $row['outstanding'] }}</td>
                                 <td>{{ $row['eta_display'] }}</td>
                                 @if (($pending['action'] ?? '') === 'eta')
-                                    <td>{{ \Illuminate\Support\Carbon::parse($pending['date'])->format('d/m/Y') }}</td>
+                                    <td>
+                                        @if ($wholeOrder)
+                                            <span x-text="eta.trim() === '' ? '—' : eta"></span>
+                                        @else
+                                            {{ \Illuminate\Support\Carbon::parse($pending['date'])->format('d/m/Y') }}
+                                        @endif
+                                    </td>
                                 @endif
                             </tr>
                         @endforeach
@@ -134,7 +171,11 @@
                     </label>
                 @endif
                 <div>
-                    <button type="button" class="primary" wire:click="confirmPending">Confirm and save</button>
+                    @if ($wholeOrder)
+                        <button type="button" class="primary" wire:click="confirmPending(eta)" x-bind:disabled="eta.trim().length !== 10">Confirm and save</button>
+                    @else
+                        <button type="button" class="primary" wire:click="confirmPending">Confirm and save</button>
+                    @endif
                     <button type="button" wire:click="cancelPending">Back</button>
                 </div>
             </div>
@@ -176,15 +217,24 @@
 
         <div class="eta-bulk">
             <label>ETA for selected lines
-                <span class="eta-date">
-                    <input type="text" wire:model.live.debounce.400ms="bulkDate" maxlength="10" placeholder="DD/MM/YYYY" aria-label="ETA for selected lines">
-                    <input type="date" class="eta-date-native" min="{{ $today }}" aria-label="Choose ETA for selected lines"
-                        x-data
+                <span class="eta-date" x-data>
+                    <input x-ref="text" type="text" class="eta-date-text" wire:model.live.debounce.400ms="bulkDate" maxlength="10" placeholder="DD/MM/YYYY" aria-label="ETA for selected lines">
+                    <button type="button" class="eta-calendar" aria-label="Open calendar for selected lines"
+                        x-on:click="
+                            const parts = ($refs.text.value || '').trim().split('/');
+                            if (parts.length === 3 && parts[2].length === 4) $refs.picker.value = parts[2] + '-' + parts[1] + '-' + parts[0];
+                            if ($refs.picker.showPicker) { $refs.picker.showPicker(); } else { $refs.picker.click(); }
+                        ">
+                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M6.75 3v2.25M17.25 3v2.25M3.75 8.25h16.5M4.5 5.25h15a1.5 1.5 0 0 1 1.5 1.5v12a1.5 1.5 0 0 1-1.5 1.5h-15a1.5 1.5 0 0 1-1.5-1.5v-12a1.5 1.5 0 0 1 1.5-1.5Z" />
+                        </svg>
+                    </button>
+                    <input x-ref="picker" type="date" class="eta-date-picker" tabindex="-1" min="{{ $today }}" aria-hidden="true"
                         x-on:change="
-                            const iso = $event.target.value;
-                            if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) {
-                                const parts = iso.split('-');
-                                $wire.set('bulkDate', parts[2] + '/' + parts[1] + '/' + parts[0]);
+                            const parts = ($event.target.value || '').split('-');
+                            if (parts.length === 3 && parts[0].length === 4) {
+                                $refs.text.value = parts[2] + '/' + parts[1] + '/' + parts[0];
+                                $refs.text.dispatchEvent(new Event('input', { bubbles: true }));
                             }
                         ">
                 </span>
@@ -283,7 +333,7 @@
                                         open = !open;
                                     ">⋯</button>
                                     <div class="eta-menu-list" x-show="open" x-cloak x-bind:style="`top:${top}px;left:${left}px`">
-                                        <button type="button" x-on:click="open = false" wire:click="requestWholeOrder({{ $row['line_id'] }}, @js((string) ($row['eta'] ?? '')), @js($row['updated_at']))">Update whole PO</button>
+                                        <button type="button" x-on:click="open = false" wire:click="requestWholeOrder({{ $row['line_id'] }})">Update whole PO</button>
                                         <button type="button" x-on:click="open = false" wire:click="requestCancel({{ $row['line_id'] }})">Cancel outstanding</button>
                                         <button type="button" x-on:click="open = false" wire:click="requestClose({{ $row['order_id'] }})">Close PO</button>
                                     </div>

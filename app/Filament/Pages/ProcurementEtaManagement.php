@@ -2,6 +2,7 @@
 
 namespace App\Filament\Pages;
 
+use App\Models\ProcurementSupplierOrderLine;
 use App\Models\User;
 use App\Services\Procurement\NextEtaDateSyncService;
 use App\Services\Procurement\ProcurementEtaAttentionService;
@@ -43,6 +44,8 @@ class ProcurementEtaManagement extends Page
     public array $selected = [];
 
     public string $bulkDate = '';
+
+    public string $wholeOrderDate = '';
 
     public string $reason = '';
 
@@ -140,30 +143,43 @@ class ProcurementEtaManagement extends Page
             return false;
         }
 
-        if (! str_contains((string) $result['message'], 'already set')) {
+        if (! str_contains((string) $result['message'], 'already')) {
             Notification::make()->title('ETA saved')->success()->seconds(4)->send();
         }
 
         return true;
     }
 
-    public function requestWholeOrder(int $lineId, string $date, string $expectedUpdatedAt): void
+    public function requestWholeOrder(int $lineId): void
     {
         $this->authorizeManager();
-        $user = Auth::user();
-        if (! $user instanceof User) {
-            abort(403);
+        $attention = app(ProcurementEtaAttentionService::class);
+        $line = ProcurementSupplierOrderLine::query()->find($lineId);
+        if (! $line instanceof ProcurementSupplierOrderLine) {
+            Notification::make()->title('ETA change was not saved')->body('That purchase order line could not be found. Refresh and try again.')->danger()->send();
+
+            return;
         }
 
-        $result = app(ProcurementEtaManagementService::class)->updateEta(
-            $user,
-            [$lineId],
-            $date,
-            [$lineId => $expectedUpdatedAt],
-            confirmed: false,
-            expandToOrder: true,
-        );
-        $this->finish($result, [$lineId]);
+        $lines = $attention->outstandingLinesForOrder((int) $line->supplier_order_id);
+        if ($lines->isEmpty()) {
+            Notification::make()->title('ETA change was not saved')->body('That purchase order has no outstanding Active or Draft lines.')->danger()->send();
+
+            return;
+        }
+
+        $rows = $lines->map(fn (ProcurementSupplierOrderLine $row): array => $attention->present($row))->values()->all();
+        $orderNumber = (string) ($rows[0]['order_number'] ?? 'this purchase order');
+        $this->wholeOrderDate = '';
+        $this->reason = '';
+        $this->pending = [
+            'action' => 'eta',
+            'date' => '',
+            'reason' => null,
+            'whole_order' => true,
+            'rows' => $rows,
+            'message' => count($rows).' outstanding Active or Draft line(s) on '.$orderNumber.' will use the ETA you enter below. Archived products stay on the purchase order and are left unchanged.',
+        ];
     }
 
     public function saveBulk(array $tokens): void
@@ -224,13 +240,16 @@ class ProcurementEtaManagement extends Page
         $this->finish($result, []);
     }
 
-    public function confirmPending(): void
+    public function confirmPending(?string $chosenDate = null): void
     {
         $this->authorizeManager();
         $user = Auth::user();
         $pending = $this->pending;
         if (! $user instanceof User || ! is_array($pending)) {
             abort(403);
+        }
+        if (is_string($chosenDate) && trim($chosenDate) !== '') {
+            $this->wholeOrderDate = trim($chosenDate);
         }
 
         $tokens = [];
@@ -255,13 +274,21 @@ class ProcurementEtaManagement extends Page
             default => app(ProcurementEtaManagementService::class)->updateEta(
                 $user,
                 array_keys($tokens),
-                (string) ($pending['date'] ?? ''),
+                ($pending['whole_order'] ?? false) ? $this->wholeOrderDate : (string) ($pending['date'] ?? ''),
                 $tokens,
                 confirmed: true,
                 expandToOrder: false,
-                copySavedDate: (bool) ($pending['whole_order'] ?? false),
             ),
         };
+        if (($pending['whole_order'] ?? false) && ($pending['action'] ?? '') === 'eta' && (! ($result['saved'] ?? false) || str_contains((string) $result['message'], 'already'))) {
+            Notification::make()
+                ->title(($result['saved'] ?? false) ? 'Enter a different ETA' : 'ETA change was not saved')
+                ->body((string) $result['message'])
+                ->danger()
+                ->send();
+
+            return;
+        }
         $this->finish($result, array_keys($tokens));
     }
 
@@ -269,6 +296,7 @@ class ProcurementEtaManagement extends Page
     {
         $this->authorizeManager();
         $this->pending = null;
+        $this->wholeOrderDate = '';
         $this->reason = '';
     }
 
@@ -286,7 +314,9 @@ class ProcurementEtaManagement extends Page
         }
 
         $this->pending = null;
-        $notification = Notification::make()->title($result['saved'] ? 'Procurement updated' : 'ETA change was not saved')->body($result['message']);
+        $this->wholeOrderDate = '';
+        $already = str_contains((string) $result['message'], 'already');
+        $notification = Notification::make()->title($already ? 'Enter a different ETA' : ($result['saved'] ? 'Procurement updated' : 'ETA change was not saved'))->body($result['message']);
         if ($result['saved'] && ($result['shopify_confirmed'] ?? false)) {
             $notification->success();
         } elseif ($result['saved']) {
