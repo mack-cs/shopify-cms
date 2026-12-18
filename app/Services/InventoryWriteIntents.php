@@ -11,7 +11,12 @@ final class InventoryWriteIntents
 {
     public function key(Variant $variant, array $payload, ?string $batch): string
     {
-        return hash('sha256', json_encode([$variant->id, $batch, $payload, (int) $variant->inventory_write_version]));
+        return $this->keyForVersion($variant, $payload, $batch, (int) $variant->inventory_write_version);
+    }
+
+    private function keyForVersion(Variant $variant, array $payload, ?string $batch, int $version): string
+    {
+        return hash('sha256', json_encode([$variant->id, $batch, $payload, $version]));
     }
 
     public function uncertainOutcome(Variant $variant): bool
@@ -30,32 +35,87 @@ final class InventoryWriteIntents
             return 'none';
         }
 
-        if ($started->count() !== 1) {
-            return 'manual_review';
-        }
-        $intent = $started->first();
-        $tracked = $intent->payload['tracked'] ?? null;
-        $payload = ['tracked' => $tracked, 'target' => $tracked ? 0 : null, 'location' => null];
-        if (! is_bool($tracked) || $intent->intent_key !== $this->key($variant, $payload, 'stack_sellability_live')) {
-            return 'manual_review';
+        $recoveries = [];
+        foreach ($started as $intent) {
+            $batch = $this->stackBatch($variant, $intent);
+            if ($batch === null) {
+                return 'manual_review';
+            }
+            // Legacy tracked writes targeted on-hand at one location. The live
+            // available-stock snapshot cannot confirm that older physical count.
+            $applied = ($batch === 'stack_sellability_live' || !$intent->payload['tracked'])
+                && $observedTarget && $observedTracked === $intent->payload['tracked'];
+            $recoveries[$intent->id] = $applied ? 'confirmed' : 'superseded';
         }
 
-        $applied = $observedTarget && $observedTracked === $tracked;
         // Before issuing a conflicting write, wait out a full writer lease measured
         // from the last persisted attempt or failure, even when a worker crashed.
-        if ((! $applied || ! $matchesExpected)
-            && $intent->updated_at->gt(now()->subSeconds(InventoryPendingPushCancellation::LOCK_SECONDS))) {
+        $cutoff = now()->subSeconds(InventoryPendingPushCancellation::LOCK_SECONDS);
+        if (($started->count() > 1 || in_array('superseded', $recoveries, true) || !$matchesExpected)
+            && $started->contains(fn (InventoryWriteIntent $intent): bool => $intent->updated_at->gt($cutoff))) {
             return 'awaiting_recovery';
         }
 
-        $status = $applied ? 'confirmed' : 'superseded';
-        InventoryWriteIntent::whereKey($intent->id)->where('status', 'started')->update(['status' => $status]);
-        logger()->info('Recovered Shopify stack inventory write intent', [
-            'variant_id' => $variant->id, 'intent_id' => $intent->id, 'status' => $status,
+        DB::transaction(function () use ($recoveries): void {
+            foreach ($recoveries as $id => $status) {
+                InventoryWriteIntent::whereKey($id)->where('status', 'started')->update(['status' => $status]);
+            }
+        });
+        logger()->info('Recovered Shopify stack inventory write intents', [
+            'variant_id' => $variant->id, 'intent_statuses' => $recoveries,
             'observed_tracked' => $observedTracked, 'matches_expected' => $matchesExpected,
         ]);
 
-        return $status;
+        return in_array('superseded', $recoveries, true) ? 'superseded' : 'confirmed';
+    }
+
+    private function stackBatch(Variant $variant, InventoryWriteIntent $intent): ?string
+    {
+        $stored = $intent->payload;
+        $tracked = $stored['tracked'] ?? null;
+        if (!is_bool($tracked) || !array_key_exists('target', $stored) || !array_key_exists('location', $stored)
+            || ($tracked ? $stored['target'] !== 0 : !in_array($stored['target'], [0, null], true))) {
+            return null;
+        }
+        $payload = ['tracked' => $tracked, 'target' => $stored['target'], 'location' => $stored['location']];
+        $batch = $stored['stack_batch'] ?? null;
+        $version = $stored['stack_write_version'] ?? null;
+        if ($batch !== null || $version !== null) {
+            return is_string($batch) && $this->isStackBatch($batch) && is_int($version)
+                && $intent->intent_key === $this->keyForVersion($variant, $payload, $batch, $version) ? $batch : null;
+        }
+
+        // Only the live stack writer added this marker, after claiming its intent.
+        if (($stored['workflow'] ?? null) === 'stack_sellability_live' && $payload['location'] === null) {
+            return 'stack_sellability_live';
+        }
+
+        // Old rows have only a hash. Match known batch keys exactly within a
+        // bounded search of recent versions and pre-dispatch queue timestamps.
+        $current = (int) $variant->inventory_write_version;
+        $versions = range($current, max(0, $current - 16));
+        $batches = ['stack_sellability_live', 'stack_sellability_retry'];
+        if ($intent->created_at !== null) {
+            $created = $intent->created_at->timestamp;
+            for ($seconds = 0; $seconds <= 900; $seconds++) {
+                $batches[] = 'stack_sellability_'.date('YmdHis', $created - $seconds);
+            }
+        }
+        foreach ($batches as $candidate) {
+            foreach ($versions as $version) {
+                if ($intent->intent_key === $this->keyForVersion($variant, $payload, $candidate, $version)) {
+                    return $candidate;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private function isStackBatch(string $batch): bool
+    {
+        return in_array($batch, ['stack_sellability_live', 'stack_sellability_retry'], true)
+            || preg_match('/^stack_sellability_\d{14}$/D', $batch) === 1;
     }
 
     public function recordStackMutation(InventoryWriteIntent $intent, string $operation, array $request): void
@@ -86,6 +146,11 @@ final class InventoryWriteIntents
             }
             if ($existing?->status === 'confirmed') {
                 return $existing;
+            }
+
+            if ($batch !== null && $this->isStackBatch($batch)) {
+                $payload['stack_batch'] = $batch;
+                $payload['stack_write_version'] = (int) $variant->inventory_write_version;
             }
 
             return InventoryWriteIntent::updateOrCreate(['intent_key' => $key], [

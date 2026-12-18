@@ -262,8 +262,10 @@ it('recovers a ready stack in a scheduled run after the earlier tracking request
         ->and($variant->inventory_qty)->toBe(0)
         ->and($variant->inventory_local_dirty)->toBeTrue()
         ->and($intent->status)->toBe('started')
-        ->and($intent->payload['last_operation'])->toBe('inventoryItemUpdate');
+        ->and($intent->payload['last_operation'])->toBe('inventoryItemUpdate')
+        ->and($intent->payload['stack_write_version'])->toBe((int) $variant->inventory_write_version);
 
+    $variant->increment('inventory_write_version');
     $this->travel(33)->minutes();
     $shopify->timeoutBeforeTracking = false;
     app()->call([new $job, 'handle']);
@@ -274,6 +276,40 @@ it('recovers a ready stack in a scheduled run after the earlier tracking request
         ->and($variant->fresh()->inventory_local_dirty)->toBeFalse()
         ->and($variant->fresh()->inventory_sync_error)->toBeNull();
 })->with([DailyShopifyInventoryRefreshJob::class, CheckShopifyStackSellabilityJob::class]);
+
+it('blocks an understocked stack after verified legacy writes age out', function (): void {
+    $records = createInventoryWebhookStackRecords(componentQty: 0, stackTracked: false, stackQty: null);
+    $variant = $records['stack_variant'];
+    $intents = app(InventoryWriteIntents::class);
+    $shopify = fakeStackReconciliationShopify($records, componentQty: 0, stackTracked: false);
+    $shopify->reportAvailableForSale = true;
+    Mail::shouldReceive('raw')->twice();
+
+    $restore = ['tracked' => false, 'target' => null, 'location' => 'gid://shopify/Location/1'];
+    $block = ['tracked' => true, 'target' => 0, 'location' => 'gid://shopify/Location/1'];
+    $older = InventoryWriteIntent::create([
+        'variant_id' => $variant->id,
+        'intent_key' => $intents->key($variant, $restore, 'stack_sellability_retry'),
+        'payload' => $restore, 'status' => 'started',
+    ]);
+    $newer = InventoryWriteIntent::create([
+        'variant_id' => $variant->id,
+        'intent_key' => $intents->key($variant, $block, 'stack_sellability_'.now()->subSeconds(20)->format('YmdHis')),
+        'payload' => $block, 'status' => 'started',
+    ]);
+    $variant->increment('inventory_write_version');
+    $service = app(StackBundleSellabilityService::class);
+    expect($service->checkPeriodically()['shopify_stack_verification_failures'])->toBe(1)
+        ->and($shopify->mutations)->toBe([])
+        ->and($older->fresh()->status)->toBe('started');
+
+    $this->travel(33)->minutes();
+    expect($service->checkPeriodically()['forced_unsellable'])->toBe(1)
+        ->and($shopify->mutations)->toBe(['tracking'])
+        ->and($shopify->tracked)->toBeTrue()
+        ->and($older->fresh()->status)->toBe('confirmed')
+        ->and($newer->fresh()->status)->toBe('superseded');
+});
 
 it('queues the same unique periodic job from the operator command', function (): void {
     Queue::fake();
@@ -307,6 +343,12 @@ it('does not resolve an uncertain non-stack inventory intent on the same variant
     $intent = app(InventoryWriteIntents::class)->claim(
         $records['stack_variant'], ['tracked' => true, 'target' => 0, 'location' => null], 'inventory_approval_test',
     );
+    $payload = ['tracked' => false, 'target' => null, 'location' => null];
+    $stackIntent = InventoryWriteIntent::create([
+        'variant_id' => $records['stack_variant']->id,
+        'intent_key' => app(InventoryWriteIntents::class)->key($records['stack_variant'], $payload, 'stack_sellability_live'),
+        'payload' => $payload, 'status' => 'started',
+    ]);
     Mail::shouldReceive('raw')->once()->withArgs(
         fn (string $body): bool => str_contains($body, 'Manual intervention required')
     );
@@ -315,7 +357,8 @@ it('does not resolve an uncertain non-stack inventory intent on the same variant
         ->enforceForInventoryItem($records['component_variant']->shopify_inventory_item_id);
     expect($summary['shopify_stack_verification_failures'])->toBe(1)
         ->and($shopify->mutations)->toBe([])
-        ->and($intent->fresh()->status)->toBe('started');
+        ->and($intent->fresh()->status)->toBe('started')
+        ->and($stackIntent->fresh()->status)->toBe('started');
 });
 
 it('reports and verifies a stack that was still purchasable with a component shortage', function (): void {

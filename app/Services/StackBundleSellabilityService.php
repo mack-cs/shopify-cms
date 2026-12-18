@@ -715,7 +715,9 @@ final class StackBundleSellabilityService
             if ($observed['inventory_policy'] !== '') {
                 $variant->inventory_policy = $observed['inventory_policy'];
             }
-            if ($error === null && str_starts_with((string) $variant->inventory_sync_batch_id, 'stack_sellability_')) {
+            if ($error !== null) {
+                $variant->inventory_sync_batch_id = 'stack_sellability_live_pending';
+            } elseif (str_starts_with((string) $variant->inventory_sync_batch_id, 'stack_sellability_')) {
                 $variant->inventory_sync_batch_id = 'stack_sellability_live';
             }
             $changed = $variant->isDirty();
