@@ -31,25 +31,29 @@ final class ProcurementEtaManagementService
      * @param  array<int, string>  $expectedUpdatedAt
      * @return array<string, mixed>
      */
-    public function updateEta(User $user, array $lineIds, string $date, array $expectedUpdatedAt, bool $confirmed, bool $expandToOrder): array
+    public function updateEta(User $user, array $lineIds, string $date, array $expectedUpdatedAt, bool $confirmed, bool $expandToOrder, bool $copySavedDate = false): array
     {
         $this->assertUser($user);
+        $copyingSavedDate = $expandToOrder || $copySavedDate;
         try {
-            $date = $this->attentionDate($date);
+            $date = $this->attentionDate($date, $copyingSavedDate);
             $lines = $this->lockedTargets($lineIds, $expandToOrder);
+            if ($copyingSavedDate && $this->dateIsPast($date) && ! $lines->contains(fn (ProcurementSupplierOrderLine $line): bool => $line->eta_date?->format('Y-m-d') === $date)) {
+                throw ValidationException::withMessages(['eta_date' => 'The new ETA cannot be in the past.']);
+            }
         } catch (ValidationException $exception) {
             return $this->result(false, false, $this->validationMessage($exception), null, false);
+        }
+
+        $changed = $lines->filter(fn (ProcurementSupplierOrderLine $line): bool => $line->eta_date?->format('Y-m-d') !== $date)->values();
+        if ($changed->isEmpty()) {
+            return $this->result(true, false, 'Those ETAs are already set. Shopify was not contacted.', null, false);
         }
         if ($lines->count() > 1 && ! $confirmed) {
             return $this->preview('eta', $lines, $date, $expandToOrder);
         }
         if ($confirmed && $missing = $this->missingToken($lines, $expectedUpdatedAt)) {
             return $missing;
-        }
-
-        $changed = $lines->filter(fn (ProcurementSupplierOrderLine $line): bool => $line->eta_date?->format('Y-m-d') !== $date)->values();
-        if ($changed->isEmpty()) {
-            return $this->result(true, false, 'Those ETAs are already set. Shopify was not contacted.', null, false);
         }
 
         $before = $this->snapshot($changed);
@@ -253,7 +257,7 @@ final class ProcurementEtaManagementService
         abort_unless(ProcurementEtaPermission::allows($user), 403);
     }
 
-    private function attentionDate(string $date): string
+    private function attentionDate(string $date, bool $allowPast = false): string
     {
         $text = trim($date);
         if ($text === '') {
@@ -277,11 +281,18 @@ final class ProcurementEtaManagementService
         }
 
         $parsed = $parsed->startOfDay();
-        if ($parsed->lt($this->attention->today())) {
+        if (! $allowPast && $parsed->lt($this->attention->today())) {
             throw ValidationException::withMessages(['eta_date' => 'The new ETA cannot be in the past.']);
         }
 
         return $parsed->toDateString();
+    }
+
+    private function dateIsPast(string $date): bool
+    {
+        $parsed = Carbon::createFromFormat('!Y-m-d', $date, $this->attention->timezone());
+
+        return $parsed instanceof Carbon && $parsed->startOfDay()->lt($this->attention->today());
     }
 
     /**
@@ -334,12 +345,13 @@ final class ProcurementEtaManagementService
     {
         $rows = $lines->map(fn (ProcurementSupplierOrderLine $line): array => $this->attention->present($line))->values()->all();
         $orderNumbers = collect($rows)->pluck('order_number')->unique()->implode(', ');
+        $shownDate = $date === null ? 'this ETA' : Carbon::createFromFormat('!Y-m-d', $date, $this->attention->timezone())->format('d/m/Y');
         $message = match ($action) {
             'cancel' => 'Cancel '.$rows[0]['outstanding'].' outstanding for '.$rows[0]['sku'].' on '.$rows[0]['order_number'].'. Physical stock will not change, and other products on this purchase order will stay open.',
             'close' => 'Close '.$orderNumbers.' by cancelling the outstanding quantity on the '.count($rows).' line(s) listed below, including archived products. Received lines stay in the receiving history. Physical stock will not change. Lines that are not listed will not be cancelled.',
             default => $wholeOrder
-                ? count($rows).' outstanding Active or Draft line(s) on '.$orderNumbers.' will use this ETA. Archived products stay on the purchase order workflow and are left unchanged.'
-                : count($rows).' selected order line(s) will use this ETA. Unselected lines, including other products on the same purchase orders, keep their current ETAs.',
+                ? count($rows).' outstanding Active or Draft line(s) on '.$orderNumbers.' will use '.$shownDate.'. Archived products stay on the purchase order workflow and are left unchanged.'
+                : count($rows).' selected order line(s) will use '.$shownDate.'. Unselected lines, including other products on the same purchase orders, keep their current ETAs.',
         };
 
         return $this->result(false, true, $message, null, false, [], [

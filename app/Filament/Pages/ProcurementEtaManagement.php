@@ -257,8 +257,9 @@ class ProcurementEtaManagement extends Page
                 array_keys($tokens),
                 (string) ($pending['date'] ?? ''),
                 $tokens,
-                true,
-                false,
+                confirmed: true,
+                expandToOrder: false,
+                copySavedDate: (bool) ($pending['whole_order'] ?? false),
             ),
         };
         $this->finish($result, array_keys($tokens));
