@@ -15,6 +15,53 @@ use Livewire\Livewire;
 
 uses(RefreshDatabase::class);
 
+it('defaults to active stacks and uses Shopify product status for the archived tab', function (): void {
+    Queue::fake();
+    $this->actingAs(User::factory()->create());
+    [$active, $draft, $archived] = NewProductDraft::withoutEvents(fn () => collect([
+        ['title' => 'Active stack example', 'status' => 'ACTIVE'],
+        ['title' => 'Draft stack example', 'status' => 'draft'],
+        ['title' => 'Archived stack example', 'status' => 'active'],
+    ])->map(fn (array $attributes) => NewProductDraft::create($attributes + ['bundle_product_ids' => [1]])));
+
+    Cache::put(CheckShopifyStackInventory::RESULT_KEY, [
+        'checked_at' => now()->toIso8601String(),
+        'rows' => [$archived->id => [
+            'status' => 'Ready · Shopify unavailable',
+            'reason' => 'Previous audit summary.',
+            'parent' => [
+                'product_status' => 'ARCHIVED',
+                'available_for_sale' => true,
+                'observed_at' => now()->toIso8601String(),
+                'tracked' => false,
+            ],
+        ]],
+    ]);
+
+    Livewire::test(ListStackInventories::class)
+        ->assertSet('activeTab', 'active')
+        ->assertCanSeeTableRecords([$active])
+        ->assertCanNotSeeTableRecords([$draft, $archived])
+        ->set('activeTab', 'draft')
+        ->assertCanSeeTableRecords([$draft])
+        ->assertCanNotSeeTableRecords([$active, $archived])
+        ->set('activeTab', 'archived')
+        ->assertCanSeeTableRecords([$archived])
+        ->assertCanNotSeeTableRecords([$active, $draft])
+        ->assertDontSee('Available for sale');
+
+    $report = Cache::get(CheckShopifyStackInventory::RESULT_KEY);
+    $report['rows'][$archived->id]['last_product_status'] = 'ARCHIVED';
+    $report['rows'][$archived->id]['parent'] = ['error' => 'Shopify check failed'];
+    Cache::put(CheckShopifyStackInventory::RESULT_KEY, $report);
+    \Illuminate\Support\Once::flush();
+
+    Livewire::test(ListStackInventories::class)
+        ->assertCanNotSeeTableRecords([$archived])
+        ->set('activeTab', 'archived')
+        ->assertCanSeeTableRecords([$archived]);
+});
+
 it('shows stack component available and on hand inventory', function (): void {
     $user = User::factory()->create();
     $import = Import::query()->create([

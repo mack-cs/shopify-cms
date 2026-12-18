@@ -43,6 +43,9 @@ final class StackInventoryAuditService
 
         if (isset($live['error'])) {
             $reason = $live['error'];
+        } elseif (in_array(strtoupper($live['product_status']), ['ARCHIVED', 'DRAFT'], true)) {
+            $status = ucfirst(strtolower($live['product_status']));
+            $reason = 'Shopify product status is '.$status.'.';
         } elseif ($blocked && $live['available_for_sale'] === true) {
             $status = 'Understocked · Shopify available';
             $available = $blocked['available_quantity'] ?? 'unknown';

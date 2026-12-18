@@ -85,6 +85,7 @@ final class StackInventoryResource extends Resource
                     ->color(fn (string $state): string => match ($state) {
                         'Available for sale' => 'success',
                         'Unavailable for sale' => 'danger',
+                        'Archived', 'Draft' => 'gray',
                         default => 'warning',
                     })
                     ->wrap(),
@@ -101,7 +102,12 @@ final class StackInventoryResource extends Resource
                     ->wrap(),
                 TextColumn::make('shopify_stock_check')
                     ->label('Shopify Inventory Audit')
-                    ->state(fn (NewProductDraft $record): ?string => self::shopifyRow($record)['status'] ?? null)
+                    ->state(function (NewProductDraft $record): ?string {
+                        $row = self::shopifyRow($record);
+                        $status = strtolower((string) data_get($row, 'parent.product_status'));
+
+                        return in_array($status, ['archived', 'draft'], true) ? ucfirst($status) : ($row['status'] ?? null);
+                    })
                     ->description(function (NewProductDraft $record): ?string {
                         $row = self::shopifyRow($record);
                         if ($row === []) {
@@ -109,6 +115,9 @@ final class StackInventoryResource extends Resource
                         }
 
                         $parent = $row['parent'];
+                        if (in_array(strtoupper((string) ($parent['product_status'] ?? '')), ['ARCHIVED', 'DRAFT'], true)) {
+                            return null;
+                        }
                         $quantity = match ($parent['tracked'] ?? null) {
                             true => ($parent['available_quantity'] ?? 'Unknown').' available',
                             false => 'Tracking off',
@@ -120,6 +129,7 @@ final class StackInventoryResource extends Resource
                     ->placeholder('Run Shopify check')
                     ->badge()
                     ->color(fn (?string $state): string => match (true) {
+                        in_array($state, ['Archived', 'Draft'], true) => 'gray',
                         $state === 'Ready · Shopify available' => 'success',
                         in_array($state, self::STOCK_MISMATCHES, true) => 'danger',
                         default => 'warning',
@@ -133,7 +143,8 @@ final class StackInventoryResource extends Resource
                 Filter::make('ready_stock_mismatch')
                     ->label('Shopify stock mismatches')
                     ->query(fn (Builder $query): Builder => $query->whereKey(collect(self::shopifyReport()['rows'] ?? [])
-                        ->filter(fn (array $row): bool => in_array($row['status'], self::STOCK_MISMATCHES, true))
+                        ->filter(fn (array $row): bool => strtoupper((string) data_get($row, 'parent.product_status')) === 'ACTIVE'
+                            && in_array($row['status'], self::STOCK_MISMATCHES, true))
                         ->keys()->all())),
             ])
             ->striped()
@@ -271,7 +282,12 @@ final class StackInventoryResource extends Resource
 
     private static function shopifySellability(NewProductDraft $record): string
     {
-        $parent = self::shopifyRow($record)['parent'] ?? [];
+        $row = self::shopifyRow($record);
+        $parent = $row['parent'] ?? [];
+        $status = strtolower((string) ($parent['product_status'] ?? $row['last_product_status'] ?? $record->status));
+        if (in_array($status, ['archived', 'draft'], true)) {
+            return ucfirst($status);
+        }
         $available = $parent['available_for_sale'] ?? null;
         if (!is_bool($available) || empty($parent['observed_at'])) {
             return Cache::has(CheckShopifyStackInventory::PENDING_KEY) ? 'Checking Shopify' : 'Unverified';

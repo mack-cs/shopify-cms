@@ -8,6 +8,8 @@ use App\Services\StackInventoryAuditService;
 use Filament\Actions\Action;
 use Filament\Notifications\Notification;
 use Filament\Resources\Pages\ListRecords;
+use Filament\Resources\Pages\ListRecords\Tab;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Cache;
 use League\Csv\Writer;
 use Symfony\Component\HttpFoundation\StreamedResponse;
@@ -15,6 +17,27 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 final class ListStackInventories extends ListRecords
 {
     protected static string $resource = StackInventoryResource::class;
+
+    public function getTabs(): array
+    {
+        $shopifyStatuses = collect(StackInventoryResource::shopifyReport()['rows'] ?? [])
+            ->map(fn (array $row): string => strtolower((string) ($row['parent']['product_status'] ?? $row['last_product_status'] ?? '')))
+            ->filter();
+
+        $tabs = [];
+        foreach (['active' => 'Active', 'draft' => 'Drafts', 'archived' => 'Archived'] as $status => $label) {
+            $observedIds = $shopifyStatuses->filter(fn (string $value): bool => $value === $status)->keys()->all();
+            $tabs[$status] = Tab::make($label)->modifyQueryUsing(
+                fn (Builder $query): Builder => $query->where(fn (Builder $query): Builder => $query
+                    ->whereKey($observedIds)
+                    ->orWhere(fn (Builder $fallback): Builder => $fallback
+                        ->whereKeyNot($shopifyStatuses->keys()->all())
+                        ->whereRaw('LOWER(status) = ?', [$status]))),
+            );
+        }
+
+        return $tabs;
+    }
 
     public function mount(): void
     {

@@ -33,9 +33,16 @@ final class CheckShopifyStackInventory implements ShouldQueue, ShouldBeUnique
 
     public function handle(StackInventoryAuditService $audit): void
     {
+        $previousRows = Cache::get(self::RESULT_KEY, [])['rows'] ?? [];
         $rows = [];
         foreach (NewProductDraft::query()->whereNotNull('bundle_product_ids')->lazyById(100) as $stack) {
-            $rows[$stack->id] = $audit->checkShopify($stack);
+            $row = $audit->checkShopify($stack);
+            $previous = $previousRows[$stack->id] ?? [];
+            $row['last_product_status'] = $row['parent']['product_status']
+                ?? $previous['last_product_status']
+                ?? $previous['parent']['product_status']
+                ?? null;
+            $rows[$stack->id] = $row;
         }
 
         Cache::put(self::RESULT_KEY, ['checked_at' => now()->toIso8601String(), 'rows' => $rows], now()->addDay());
