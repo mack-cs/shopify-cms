@@ -9,6 +9,7 @@
             $bulkTokens[(int) $row['line_id']] = $row['updated_at'];
         }
     }
+    $bulkReady = count($selectedIds) > 0 && preg_match('/^(?:\d{4}-\d{2}-\d{2}|\d{2}\/\d{2}\/\d{4})$/', trim($bulkDate)) === 1;
     $cards = [
         'overdue' => 'Overdue',
         'due_today' => 'Due today',
@@ -19,40 +20,49 @@
 
 <x-filament-panels::page>
     <style>
-        .eta-wrap { display: grid; gap: 12px; }
-        .eta-note { color: #44403c; font-size: 13px; line-height: 1.45; margin: 0; }
+        [x-cloak] { display: none !important; }
+        .eta-wrap { display: grid; gap: 10px; }
+        .eta-note { color: #44403c; font-size: 13px; line-height: 1.4; margin: 0; }
         .eta-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
         .eta-card { border: 1px solid #e7e5e4; border-radius: 8px; padding: 8px 10px; background: #fff; }
         .eta-card strong { display: block; font-size: 12px; font-weight: 650; }
         .eta-card span { display: block; margin-top: 2px; font-size: 18px; font-variant-numeric: tabular-nums; }
         .eta-card small { color: #57534e; font-size: 11px; }
-        .eta-card.overdue { border-color: #fecaca; background: #fef2f2; }
-        .eta-card.today { border-color: #fde68a; background: #fffbeb; }
+        .eta-card.overdue { border-color: #fecaca; background: #fff; }
+        .eta-card.today { border-color: #fde68a; background: #fff; }
         .eta-toolbar, .eta-bulk { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
         .eta-toolbar label, .eta-bulk label, .eta-confirm label { display: grid; gap: 2px; font-size: 11px; color: #44403c; }
-        .eta-toolbar input, .eta-toolbar select, .eta-bulk input, .eta-confirm input, .eta-confirm textarea, .eta-table input[type="date"] {
+        .eta-toolbar input, .eta-toolbar select, .eta-bulk input, .eta-confirm input, .eta-confirm textarea {
             border: 1px solid #d6d3d1; border-radius: 6px; padding: 4px 6px; font-size: 12px; background: #fff;
         }
-        .eta-table-scroll { max-height: calc(100vh - 320px); overflow: auto; border: 1px solid #d6d3d1; border-radius: 8px; background: #fff; }
-        .eta-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-        .eta-table th { position: sticky; top: 0; background: #fafaf9; text-align: left; font-size: 11px; padding: 6px; border-bottom: 1px solid #d6d3d1; white-space: nowrap; }
-        .eta-table td { padding: 4px 6px; border-bottom: 1px solid #f5f5f4; vertical-align: middle; }
-        .eta-table tr.overdue { background: #fff1f2; }
-        .eta-table tr.due_today { background: #fffbeb; }
-        .eta-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .eta-table-scroll { max-height: calc(100vh - 250px); overflow: auto; border: 1px solid #d6d3d1; border-radius: 8px; background: #fff; }
+        .eta-table { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; }
+        .eta-table th { position: sticky; top: 0; z-index: 3; background: #fafaf9; text-align: left; font-size: 11px; font-weight: 650; padding: 4px 6px; border-bottom: 1px solid #d6d3d1; white-space: nowrap; }
+        .eta-table td { padding: 9px 6px; border-bottom: 1px solid #f5f5f4; vertical-align: middle; background: #fff; line-height: 1.25; }
+        .eta-table tr.overdue td:first-child { box-shadow: inset 3px 0 0 #e11d48; }
+        .eta-table tr.due_today td:first-child { box-shadow: inset 3px 0 0 #d97706; }
+        .eta-product { min-width: 240px; max-width: 340px; }
+        .eta-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; width: 1%; }
         .eta-sku { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; }
-        .eta-pill { display: inline-block; border-radius: 999px; padding: 1px 6px; font-size: 11px; font-weight: 650; }
-        .eta-pill.overdue { background: #fecaca; color: #7f1d1d; }
-        .eta-pill.due_today { background: #fde68a; color: #78350f; }
+        .eta-pill { display: inline-block; border-radius: 999px; padding: 0 5px; font-size: 10px; font-weight: 650; line-height: 16px; }
+        .eta-pill.overdue { background: #fee2e2; color: #991b1b; }
+        .eta-pill.due_today { background: #fef3c7; color: #92400e; }
         .eta-pill.upcoming { background: #dbeafe; color: #1e3a8a; }
         .eta-pill.active { background: #dcfce7; color: #14532d; }
         .eta-pill.draft { background: #e0e7ff; color: #312e81; }
-        .eta-actions { display: flex; flex-wrap: wrap; gap: 4px; }
-        .eta-actions button, .eta-bulk button, .eta-confirm button {
-            border: 1px solid #d6d3d1; background: #fff; border-radius: 6px; padding: 3px 6px; font-size: 11px; cursor: pointer;
-        }
-        .eta-actions button.primary, .eta-bulk button.primary, .eta-confirm button.primary { background: #b45309; border-color: #b45309; color: #fff; }
-        .eta-actions button.danger, .eta-confirm button.danger { background: #fff; color: #991b1b; border-color: #fecaca; }
+        .eta-date { display: inline-flex; align-items: center; gap: 2px; min-height: 26px; }
+        .eta-date-text { width: 6.5rem; height: 26px; padding: 0 4px; font-size: 12px; border: 1px solid #d6d3d1; border-radius: 4px; background: #fff; }
+        .eta-date-native { width: 22px; height: 26px; padding: 0; border: 0; background: transparent; cursor: pointer; }
+        .eta-date-native::-webkit-datetime-edit, .eta-date-native::-webkit-inner-spin-button { display: none; }
+        .eta-saving { font-size: 10px; color: #57534e; white-space: nowrap; }
+        .eta-menu { position: relative; }
+        .eta-menu-button { width: 28px; height: 26px; border: 1px solid #d6d3d1; background: #fff; border-radius: 4px; cursor: pointer; font-size: 16px; line-height: 1; }
+        .eta-menu-list { position: fixed; z-index: 30; min-width: 168px; background: #fff; border: 1px solid #d6d3d1; border-radius: 6px; box-shadow: 0 8px 20px rgba(0,0,0,.08); display: grid; padding: 4px; }
+        .eta-menu-list button { border: 0; background: #fff; text-align: left; padding: 6px 8px; font-size: 12px; border-radius: 4px; cursor: pointer; }
+        .eta-menu-list button:hover { background: #fafaf9; }
+        .eta-bulk button, .eta-confirm button { border: 1px solid #d6d3d1; background: #fff; border-radius: 6px; padding: 4px 8px; font-size: 12px; cursor: pointer; }
+        .eta-bulk button.primary, .eta-confirm button.primary { background: #b45309; border-color: #b45309; color: #fff; }
+        .eta-bulk button:disabled { opacity: .45; cursor: not-allowed; }
         .eta-confirm { border: 1px solid #fdba74; background: #fff7ed; border-radius: 8px; padding: 10px; display: grid; gap: 8px; }
         .eta-confirm table { width: 100%; border-collapse: collapse; font-size: 12px; background: #fff; }
         .eta-confirm th, .eta-confirm td { border-bottom: 1px solid #f5f5f4; padding: 4px 6px; text-align: left; }
@@ -62,10 +72,9 @@
 
     <div class="eta-wrap">
         <p class="eta-note">
-            Expected arrival dates stay on the purchase order lines. Saving one row changes only that SKU.
-            Select lines across purchase orders to give them one ETA.             Use “Whole PO” when every outstanding Active or Draft product on that order should move together. Archived lines are left unchanged by an ETA update.
-            Close PO lists every outstanding line on the order, including archived products, before anything is cancelled.
-            The list is rebuilt from procurement records, using {{ config('procurement.timezone') }}.
+            Choosing a complete date saves that purchase-order line. Dates are shown as DD/MM/YYYY.
+            Select lines to give them one ETA, then use Update selected. Update whole PO applies the line’s saved ETA to every outstanding Active or Draft product on that order.
+            Close PO lists every outstanding line, including archived products, before anything is cancelled.
             @unless ($this->syncEnabled())
                 Shopify Next ETA synchronisation is turned off, so a saved date is not marked as synchronised.
             @endunless
@@ -80,7 +89,6 @@
                 </div>
             @endforeach
         </div>
-        <p class="eta-note">Counts follow the product status filter. A product with more than one open purchase order is counted once in the total and once in each card it matches.</p>
 
         @if (is_array($pending))
             <div class="eta-confirm">
@@ -125,7 +133,7 @@
                         <textarea wire:model="reason" rows="2" placeholder="Why is this stock no longer expected?"></textarea>
                     </label>
                 @endif
-                <div class="eta-actions">
+                <div>
                     <button type="button" class="primary" wire:click="confirmPending">Confirm and save</button>
                     <button type="button" wire:click="cancelPending">Back</button>
                 </div>
@@ -167,10 +175,21 @@
         </div>
 
         <div class="eta-bulk">
-            <label>New ETA for selected lines
-                <input type="date" wire:model="bulkDate" min="{{ $today }}">
+            <label>ETA for selected lines
+                <span class="eta-date">
+                    <input type="text" wire:model.live.debounce.400ms="bulkDate" maxlength="10" placeholder="DD/MM/YYYY" aria-label="ETA for selected lines">
+                    <input type="date" class="eta-date-native" min="{{ $today }}" aria-label="Choose ETA for selected lines"
+                        x-data
+                        x-on:change="
+                            const iso = $event.target.value;
+                            if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) {
+                                const parts = iso.split('-');
+                                $wire.set('bulkDate', parts[2] + '/' + parts[1] + '/' + parts[0]);
+                            }
+                        ">
+                </span>
             </label>
-            <button type="button" class="primary" wire:click="saveBulk(@js($bulkTokens))">Update {{ count($selectedIds) }} selected</button>
+            <button type="button" class="primary" wire:click="saveBulk(@js($bulkTokens))" @disabled(! $bulkReady)>Update {{ count($selectedIds) }} selected</button>
         </div>
 
         <div class="eta-table-scroll">
@@ -186,18 +205,20 @@
                         <th class="eta-num">Ordered</th>
                         <th class="eta-num">Received</th>
                         <th class="eta-num">Outstanding</th>
-                        <th>Current ETA</th>
-                        <th>New ETA</th>
+                        <th>ETA</th>
                         <th>ETA status</th>
-                        <th>Actions</th>
+                        <th></th>
                     </tr>
                 </thead>
                 <tbody>
                     @forelse ($rows as $row)
-                        <tr wire:key="eta-line-{{ $row['line_id'] }}" class="{{ $row['category'] }}">
+                        @php
+                            $display = $row['eta_display'] === '—' ? '' : $row['eta_display'];
+                        @endphp
+                        <tr wire:key="eta-line-{{ $row['line_id'] }}-{{ $row['updated_at'] }}" class="{{ $row['category'] }}">
                             <td><input type="checkbox" value="{{ $row['line_id'] }}" wire:model.live="selected"></td>
                             <td class="eta-sku">{{ $row['sku'] }}</td>
-                            <td>{{ $row['product_name'] }}</td>
+                            <td class="eta-product">{{ $row['product_name'] }}</td>
                             <td><span class="eta-pill {{ $row['product_status'] }}">{{ $row['product_status_label'] }}</span></td>
                             <td>
                                 @if ($row['order_url'])
@@ -210,21 +231,68 @@
                             <td class="eta-num">{{ $row['quantity_ordered'] }}</td>
                             <td class="eta-num">{{ $row['quantity_received'] }}</td>
                             <td class="eta-num">{{ $row['outstanding'] }}</td>
-                            <td>{{ $row['eta_display'] }}</td>
-                            <td><input type="date" min="{{ $today }}" wire:model="draftDates.{{ $row['line_id'] }}"></td>
+                            <td>
+                                <div class="eta-date"
+                                    wire:key="eta-input-{{ $row['line_id'] }}-{{ $row['updated_at'] }}"
+                                    x-data="{
+                                        saved: @js($display),
+                                        iso: @js($row['eta'] ?? ''),
+                                        busy: false,
+                                        restore() {
+                                            this.$refs.text.value = this.saved;
+                                            if (this.$refs.picker) this.$refs.picker.value = this.iso || '';
+                                        },
+                                        async commit(value) {
+                                            const text = (value || '').trim();
+                                            const iso = /^\d{4}-\d{2}-\d{2}$/.test(text);
+                                            const local = /^\d{2}\/\d{2}\/\d{4}$/.test(text);
+                                            if (!iso && !local) {
+                                                this.restore();
+                                                return;
+                                            }
+                                            const display = iso ? text.slice(8, 10) + '/' + text.slice(5, 7) + '/' + text.slice(0, 4) : text;
+                                            if (display === this.saved || this.busy) {
+                                                this.$refs.text.value = this.saved;
+                                                return;
+                                            }
+                                            this.busy = true;
+                                            this.$refs.text.value = display;
+                                            const ok = await $wire.saveLineDate({{ (int) $row['line_id'] }}, text, @js($row['updated_at']));
+                                            this.busy = false;
+                                            if (!ok) this.restore();
+                                        }
+                                    }">
+                                    <input x-ref="text" type="text" class="eta-date-text" maxlength="10" inputmode="numeric" placeholder="DD/MM/YYYY"
+                                        value="{{ $display }}" aria-label="ETA for {{ $row['sku'] }}" :disabled="busy"
+                                        x-on:change="commit($event.target.value)">
+                                    <input x-ref="picker" type="date" class="eta-date-native" min="{{ $today }}" value="{{ $row['eta'] }}"
+                                        aria-label="Open calendar for {{ $row['sku'] }}" :disabled="busy"
+                                        x-on:change="commit($event.target.value)">
+                                    <span class="eta-saving" x-show="busy" x-cloak>Saving</span>
+                                </div>
+                            </td>
                             <td><span class="eta-pill {{ $row['category'] }}">{{ $row['category_label'] }}</span></td>
                             <td>
-                                <div class="eta-actions">
-                                    <button type="button" class="primary" wire:click="saveLine({{ $row['line_id'] }}, @js($row['updated_at']), false)">Save</button>
-                                    <button type="button" wire:click="saveLine({{ $row['line_id'] }}, @js($row['updated_at']), true)">Whole PO</button>
-                                    <button type="button" class="danger" wire:click="requestCancel({{ $row['line_id'] }})">Cancel outstanding</button>
-                                    <button type="button" class="danger" wire:click="requestClose({{ $row['order_id'] }})">Close PO</button>
+                                <div class="eta-menu" x-data="{ open: false, top: 0, left: 0 }" x-on:click.outside="open = false" x-on:keydown.escape.window="open = false">
+                                    <button type="button" class="eta-menu-button" aria-label="Actions for {{ $row['sku'] }}" x-on:click="
+                                        const rect = $el.getBoundingClientRect();
+                                        const menuHeight = 112;
+                                        const below = rect.bottom + 4;
+                                        top = below + menuHeight > window.innerHeight ? Math.max(8, rect.top - menuHeight - 4) : below;
+                                        left = Math.max(8, rect.right - 168);
+                                        open = !open;
+                                    ">⋯</button>
+                                    <div class="eta-menu-list" x-show="open" x-cloak x-bind:style="`top:${top}px;left:${left}px`">
+                                        <button type="button" x-on:click="open = false" wire:click="requestWholeOrder({{ $row['line_id'] }}, @js((string) ($row['eta'] ?? '')), @js($row['updated_at']))">Update whole PO</button>
+                                        <button type="button" x-on:click="open = false" wire:click="requestCancel({{ $row['line_id'] }})">Cancel outstanding</button>
+                                        <button type="button" x-on:click="open = false" wire:click="requestClose({{ $row['order_id'] }})">Close PO</button>
+                                    </div>
                                 </div>
                             </td>
                         </tr>
                     @empty
                         <tr>
-                            <td colspan="13" class="eta-empty">No outstanding purchase order lines need attention for this filter.</td>
+                            <td colspan="12" class="eta-empty">No outstanding purchase order lines need attention for this filter.</td>
                         </tr>
                     @endforelse
                 </tbody>

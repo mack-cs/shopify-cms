@@ -11,6 +11,7 @@ use Filament\Notifications\Notification;
 use Filament\Pages\Page;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 
 class ProcurementEtaManagement extends Page
 {
@@ -37,9 +38,6 @@ class ProcurementEtaManagement extends Page
     public string $productStatus = ProcurementEtaAttentionService::STATUS_ACTIVE_DRAFT;
 
     public string $sort = 'oldest';
-
-    /** @var array<int|string, string> */
-    public array $draftDates = [];
 
     /** @var array<int, int|string> */
     public array $selected = [];
@@ -106,7 +104,50 @@ class ProcurementEtaManagement extends Page
         return app(ProcurementEtaAttentionService::class)->today()->toDateString();
     }
 
-    public function saveLine(int $lineId, string $expectedUpdatedAt, bool $wholeOrder = false): void
+    public function saveLineDate(int $lineId, string $date, string $expectedUpdatedAt): bool
+    {
+        $this->authorizeManager();
+        $user = Auth::user();
+        if (! $user instanceof User) {
+            abort(403);
+        }
+
+        $lock = Cache::lock('procurement-eta-line-'.$lineId, 20);
+        if (! $lock->get()) {
+            return false;
+        }
+
+        try {
+            $result = app(ProcurementEtaManagementService::class)->updateEta(
+                $user,
+                [$lineId],
+                $date,
+                [$lineId => $expectedUpdatedAt],
+                confirmed: true,
+                expandToOrder: false,
+            );
+        } finally {
+            $lock->release();
+        }
+
+        if (! ($result['saved'] ?? false) || ($result['requires_confirmation'] ?? false)) {
+            Notification::make()
+                ->title('ETA change was not saved')
+                ->body((string) ($result['message'] ?? 'Enter a valid ETA.'))
+                ->danger()
+                ->send();
+
+            return false;
+        }
+
+        if (! str_contains((string) $result['message'], 'already set')) {
+            Notification::make()->title('ETA saved')->success()->seconds(4)->send();
+        }
+
+        return true;
+    }
+
+    public function requestWholeOrder(int $lineId, string $date, string $expectedUpdatedAt): void
     {
         $this->authorizeManager();
         $user = Auth::user();
@@ -117,10 +158,10 @@ class ProcurementEtaManagement extends Page
         $result = app(ProcurementEtaManagementService::class)->updateEta(
             $user,
             [$lineId],
-            (string) ($this->draftDates[$lineId] ?? ''),
+            $date,
             [$lineId => $expectedUpdatedAt],
-            confirmed: ! $wholeOrder,
-            expandToOrder: $wholeOrder,
+            confirmed: false,
+            expandToOrder: true,
         );
         $this->finish($result, [$lineId]);
     }
@@ -257,9 +298,6 @@ class ProcurementEtaManagement extends Page
             Notification::make()->title('Sheet update needs attention')->body($warning)->warning()->send();
         }
         if ($result['saved']) {
-            foreach ($lineIds as $lineId) {
-                unset($this->draftDates[$lineId]);
-            }
             $this->selected = [];
             $this->bulkDate = '';
             $this->reason = '';

@@ -4,6 +4,7 @@ use App\Enums\PermissionEnum;
 use App\Enums\RolesEnum;
 use App\Filament\Pages\ProcurementEtaManagement;
 use App\Filament\Resources\UserResource\Pages\EditUser;
+use App\Jobs\PublishOperationalProcurementRowsJob;
 use App\Jobs\SyncNextEtaDateMetafieldJob;
 use App\Mail\ProcurementEtaReportMail;
 use App\Models\ChangeLog;
@@ -28,6 +29,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Livewire\Livewire;
 use Spatie\Permission\Models\Permission;
@@ -218,6 +220,28 @@ it('updates one line without changing another product on the same purchase order
         ->and(ChangeLog::query()->where('source', 'eta_management')->where('field', 'eta_date')->where('model_id', $first->id)->value('old_value'))->toBe('2026-12-10')
         ->and(ChangeLog::query()->where('source', 'eta_management')->where('field', 'eta_date')->where('model_id', $first->id)->value('new_value'))->toBe('2027-03-01')
         ->and(ChangeLog::query()->where('source', 'eta_management')->where('field', 'shopify_next_eta_sync')->value('new_value'))->toBe('disabled');
+});
+
+it('queues the operational sheet update after an eta is saved', function (): void {
+    Queue::fake();
+    config(['google_sheets.enabled' => true]);
+    $manager = etaDeskManager();
+    $line = etaDeskLine('ETA-SHEET', 'PO-SHEET', '2026-12-10');
+
+    $saved = app(ProcurementEtaManagementService::class)->updateEta(
+        $manager,
+        [$line->id],
+        '2027-06-01',
+        [$line->id => etaDeskToken($line)],
+        true,
+        false,
+    );
+
+    expect($saved['saved'])->toBeTrue()
+        ->and($line->fresh()->eta_date->toDateString())->toBe('2027-06-01');
+    Queue::assertPushed(PublishOperationalProcurementRowsJob::class, function (PublishOperationalProcurementRowsJob $job) use ($line): bool {
+        return $job->variantIds === [(int) $line->variant_id] && $job->queue === 'procurement';
+    });
 });
 
 it('requires confirmation before a purchase order eta changes every outstanding product', function (): void {
@@ -498,7 +522,7 @@ it('blocks the eta page and direct updates without the permission', function ():
     $manager->revokePermissionTo(PermissionEnum::ProcurementEtaManage->value);
     app(PermissionRegistrar::class)->forgetCachedPermissions();
     $manager->unsetRelation('permissions');
-    $component->call('saveLine', $line->id, etaDeskToken($line), false)->assertForbidden();
+    $component->call('saveLineDate', $line->id, '2027-03-03', etaDeskToken($line))->assertForbidden();
     expect($line->fresh()->eta_date->toDateString())->toBe('2026-12-10');
 });
 
@@ -727,6 +751,29 @@ it('returns an email visitor to the active product filter after login', function
     ])->assertRedirect(route('filament.admin.pages.eta-management').'?product_status=active');
 });
 
+it('saves a complete eta from the page and leaves an incomplete date unchanged', function (): void {
+    $manager = etaDeskManager();
+    $line = etaDeskLine('ETA-AUTO', 'PO-AUTO', '2026-12-10');
+    $this->actingAs($manager);
+
+    Livewire::test(ProcurementEtaManagement::class)
+        ->assertSee('10/12/2026')
+        ->assertSee('Update whole PO')
+        ->assertDontSee('New ETA')
+        ->call('saveLineDate', $line->id, '12/1', etaDeskToken($line))
+        ->assertReturned(false);
+
+    expect($line->fresh()->eta_date->toDateString())->toBe('2026-12-10');
+
+    Livewire::test(ProcurementEtaManagement::class)
+        ->call('saveLineDate', $line->id, '15/01/2027', etaDeskToken($line))
+        ->assertReturned(true);
+
+    expect($line->fresh()->eta_date->toDateString())->toBe('2027-01-15')
+        ->and(app(ProcurementEtaAttentionService::class)->rows()->pluck('sku')->all())->not->toContain('ETA-AUTO')
+        ->and(ChangeLog::query()->where('source', 'eta_management')->where('field', 'eta_date')->where('model_id', $line->id)->value('new_value'))->toBe('2027-01-15');
+});
+
 it('confirms a multi-product eta from the page before saving', function (): void {
     $manager = etaDeskManager();
     $first = etaDeskLine('ETA-UI-A', 'PO-UI', '2026-12-10');
@@ -734,8 +781,7 @@ it('confirms a multi-product eta from the page before saving', function (): void
     $this->actingAs($manager);
 
     Livewire::test(ProcurementEtaManagement::class)
-        ->set('draftDates', [$first->id => '2027-07-01'])
-        ->call('saveLine', $first->id, etaDeskToken($first), true)
+        ->call('requestWholeOrder', $first->id, '2027-07-01', etaDeskToken($first))
         ->assertSet('pending.action', 'eta')
         ->call('confirmPending');
 

@@ -2,6 +2,7 @@
 
 namespace App\Services\Procurement;
 
+use App\Jobs\PublishOperationalProcurementRowsJob;
 use App\Models\ChangeLog;
 use App\Models\ProcurementSupplierOrder;
 use App\Models\ProcurementSupplierOrderAmendment;
@@ -518,20 +519,12 @@ final class ProcurementEtaManagementService
     private function publishSheets(array $variantIds): array
     {
         $variantIds = array_values(array_unique(array_filter($variantIds)));
-        if ($variantIds === []) {
+        if ($variantIds === [] || ! $this->sheets->enabled()) {
             return [];
         }
 
-        try {
-            $this->sheets->publishOperational($variantIds);
-        } catch (\Throwable $exception) {
-            Log::error('Procurement ETA change was saved but the operational sheet update failed.', [
-                'variant_ids' => $variantIds,
-                'error' => $exception->getMessage(),
-            ]);
-
-            return ['Procurement was saved, but the operational sheet update failed: '.$exception->getMessage()];
-        }
+        PublishOperationalProcurementRowsJob::dispatch($variantIds)
+            ->onQueue((string) config('procurement.queue', 'procurement'));
 
         return [];
     }
