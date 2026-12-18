@@ -6,6 +6,7 @@ namespace App\Models;
 use Database\Factories\UserFactory;
 use Filament\Models\Contracts\FilamentUser;
 use Filament\Panel;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
@@ -31,6 +32,16 @@ class User extends Authenticatable implements FilamentUser
 
         return str_ends_with($this->email, '@mackscs.com') || str_ends_with($this->email, '@leighavenue.co.za');
         // return str_ends_with($this->email, '@yourdomain.com') && $this->hasVerifiedEmail();
+    }
+
+    /**
+     * Active people copied on CMS mail. syv-drag-check can still sign in, but is left off the list.
+     */
+    public function scopeReceivesCmsMailCopy(Builder $query): Builder
+    {
+        return $query->where('is_active', true)
+            ->whereRaw('LOWER(TRIM(name)) NOT IN (?, ?)', ['syv-drag-check', 'syv drag check'])
+            ->whereRaw('LOWER(email) NOT LIKE ?', ['syv-drag-check@%']);
     }
 
     protected $fillable = [

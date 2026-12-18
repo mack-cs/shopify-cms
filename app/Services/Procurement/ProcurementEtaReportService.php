@@ -161,8 +161,8 @@ final class ProcurementEtaReportService
 
     /**
      * Leanne is the active CMS user named Leanne. Her address is read from that
-     * user record. Other copies use the same active-user loop as the direct
-     * inventory correction report.
+     * user record. Other copies use the same active-user mail list as the direct
+     * inventory correction report, which leaves syv-drag-check off.
      *
      * @return array{ok:bool,to:?string,cc:array<int, string>,primary_user_id:?int,reason:?string}
      */
@@ -184,7 +184,7 @@ final class ProcurementEtaReportService
         }
 
         $copies = User::query()
-            ->where('is_active', true)
+            ->receivesCmsMailCopy()
             ->pluck('email')
             ->map(fn ($address): string => trim((string) $address))
             ->filter(fn (string $address): bool => filter_var($address, FILTER_VALIDATE_EMAIL) && strcasecmp($address, $email) !== 0)

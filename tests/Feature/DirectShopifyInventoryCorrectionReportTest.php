@@ -27,6 +27,7 @@ it('emails direct shopify corrections and copies every active user', function ()
     coverCorrectionDays();
     User::factory()->create(['name' => 'Copied Clerk', 'email' => 'copied.clerk@leighavenue.co.za', 'is_active' => true]);
     User::factory()->create(['name' => 'Former Clerk', 'email' => 'former.clerk@leighavenue.co.za', 'is_active' => false]);
+    User::factory()->create(['name' => 'syv-drag-check', 'email' => 'syv-drag-check@leighavenue.co.za', 'is_active' => true]);
     ShopifyInventoryAdjustment::query()->create([
         'adjustment_id' => 'direct-1',
         'occurred_at' => now()->subDay(),
@@ -73,6 +74,7 @@ it('emails direct shopify corrections and copies every active user', function ()
         return $mail->hasTo('shonayimack@gmail.com')
             && $mail->hasCc('copied.clerk@leighavenue.co.za')
             && ! $mail->hasCc('former.clerk@leighavenue.co.za')
+            && ! $mail->hasCc('syv-drag-check@leighavenue.co.za')
             && str_contains($html, 'Avery Clerk')
             && str_contains($html, 'LA0544')
             && ! str_contains($html, 'CMSONLY')

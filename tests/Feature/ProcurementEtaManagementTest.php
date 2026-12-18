@@ -130,6 +130,33 @@ it('includes active and draft products, excludes archived products, and filters 
         ->assertSet('productStatus', ProcurementEtaAttentionService::STATUS_ACTIVE);
 });
 
+it('leaves test products off the list and finds a line by sku', function (): void {
+    config(['procurement.include_test_products' => true]);
+    etaDeskLine('ETA-KEEP', 'PO-KEEP', '2026-12-10');
+    etaDeskLine('SAMPLE-ACTIVE', 'PO-TEST-A', '2026-12-10', [
+        'title' => 'Test product 27 May 2026',
+        'handle' => 'test-product-27-may-2026',
+        'status' => 'active',
+    ]);
+    etaDeskLine('SAMPLE-DRAFT', 'PO-TEST-D', '2026-12-10', [
+        'title' => 'Draft test bracelet',
+        'handle' => 'draft-test-bracelet',
+        'status' => 'draft',
+    ]);
+    etaDeskLine('SAMPLE-TEST', 'PO-SKU', '2026-12-10', [
+        'title' => 'Gold bracelet',
+        'handle' => 'gold-bracelet',
+        'status' => 'active',
+    ]);
+
+    $attention = app(ProcurementEtaAttentionService::class);
+
+    expect($attention->rows()->pluck('sku')->all())->toBe(['ETA-KEEP'])
+        ->and($attention->rows(['search' => 'eta-keep'])->pluck('sku')->all())->toBe(['ETA-KEEP'])
+        ->and($attention->rows(['search' => 'PO-KEEP'])->pluck('sku')->all())->toBe(['ETA-KEEP'])
+        ->and($attention->rows(['search' => 'missing'])->pluck('sku')->all())->toBe([]);
+});
+
 it('leaves purchase order lines without an eta off the attention list', function (): void {
     $line = etaDeskLine('ETA-NONE', 'PO-NONE', '2026-12-10');
     $line->forceFill(['eta_date' => null])->save();
@@ -613,6 +640,7 @@ it('sends one weekly email to leanne and the other active users', function (): v
     etaDeskUser('Old Nicky', 'old.nicky@leighavenue.co.za', ['is_active' => false]);
     etaDeskUser('Claude', 'claude@leighavenue.co.za');
     etaDeskUser('Outside', 'outside@example.com');
+    etaDeskUser('SYV Drag Check', 'syv-drag-check@leighavenue.co.za');
     etaDeskLine('ETA-MAIL', 'PO-MAIL', '2026-12-10', [], ['current_available_quantity' => 8]);
     etaDeskLine('ETA-MAIL-DRAFT', 'PO-MAIL-DRAFT', '2026-12-10', ['status' => 'draft']);
     etaDeskLine('ETA-MAIL-ARCH', 'PO-MAIL-ARCH', '2026-12-10', ['status' => 'archived']);
@@ -635,6 +663,7 @@ it('sends one weekly email to leanne and the other active users', function (): v
             && $mail->hasCc('claude@leighavenue.co.za')
             && ! $mail->hasCc('leanne.desk@example.net')
             && ! $mail->hasCc('old.nicky@leighavenue.co.za')
+            && ! $mail->hasCc('syv-drag-check@leighavenue.co.za')
             && str_contains($html, 'Hi Leanne')
             && str_contains($html, 'Review and Update ETAs')
             && str_contains($html, 'product_status=active')

@@ -279,9 +279,11 @@ final class ProcurementEtaAttentionService
 
         return ProcurementSupplierOrderLine::query()
             ->where('status', 'open')
+            ->whereRaw('LOWER(COALESCE(sku, "")) NOT LIKE ?', ['%test%'])
             ->whereHas('variant', function ($query) use ($statuses, $placeholders) {
                 $query->active()->whereHas('product', function ($product) use ($statuses, $placeholders): void {
-                    $product->whereRaw('LOWER(TRIM(COALESCE(status, ""))) in ('.$placeholders.')', $statuses);
+                    $product->whereRaw('LOWER(TRIM(COALESCE(status, ""))) in ('.$placeholders.')', $statuses)
+                        ->excludeTestProducts();
                 });
             })
             ->with([

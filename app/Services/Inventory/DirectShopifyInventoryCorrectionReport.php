@@ -223,7 +223,7 @@ final class DirectShopifyInventoryCorrectionReport
     private function copyRecipients(string $primary): array
     {
         return User::query()
-            ->where('is_active', true)
+            ->receivesCmsMailCopy()
             ->pluck('email')
             ->map(fn ($email): string => trim((string) $email))
             ->filter(fn (string $email): bool => filter_var($email, FILTER_VALIDATE_EMAIL) && strcasecmp($email, $primary) !== 0)
