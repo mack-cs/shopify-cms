@@ -3,34 +3,36 @@
 namespace App\Models;
 
 // use Illuminate\Contracts\Auth\MustVerifyEmail;
-use Filament\Panel;
-use Illuminate\Notifications\Notifiable;
+use Database\Factories\UserFactory;
 use Filament\Models\Contracts\FilamentUser;
-use Laravel\Fortify\TwoFactorAuthenticatable;
+use Filament\Panel;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Foundation\Auth\User as Authenticatable;
-use Spatie\Permission\Traits\HasRoles;
+use Illuminate\Notifications\Notifiable;
 use Illuminate\Notifications\Notification as LaravelNotification;
+use Laravel\Fortify\TwoFactorAuthenticatable;
+use Spatie\Permission\Traits\HasRoles;
 
-class User extends Authenticatable  implements FilamentUser
+class User extends Authenticatable implements FilamentUser
 {
-    /** @use HasFactory<\Database\Factories\UserFactory> */
-    use HasFactory, Notifiable, TwoFactorAuthenticatable, HasRoles;
+    /** @use HasFactory<UserFactory> */
+    use HasFactory, HasRoles, Notifiable, TwoFactorAuthenticatable;
 
     /**
      * The attributes that are mass assignable.
      *
      * @var list<string>
      */
-
     public function canAccessPanel(Panel $panel): bool
     {
-        if (!$this->is_active) {
+        if (! $this->is_active) {
             return false;
         }
-        return str_ends_with($this->email, '@mackscs.com') || str_ends_with($this->email, '@leighavenue.co.za') ;
+
+        return str_ends_with($this->email, '@mackscs.com') || str_ends_with($this->email, '@leighavenue.co.za');
         // return str_ends_with($this->email, '@yourdomain.com') && $this->hasVerifiedEmail();
     }
+
     protected $fillable = [
         'name',
         'email',
@@ -74,7 +76,4 @@ class User extends Authenticatable  implements FilamentUser
     {
         return config('services.slack.channels.assignments');
     }
-
-
-
 }

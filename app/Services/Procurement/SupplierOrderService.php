@@ -2,12 +2,12 @@
 
 namespace App\Services\Procurement;
 
-use App\Models\ProcurementSupplierOrder;
-use App\Models\ProcurementSupplierOrderAmendment;
-use App\Models\ProcurementSupplierOrderLine;
 use App\Models\ChangeLog;
 use App\Models\NewProductDraft;
 use App\Models\ProcurementIncomingStock;
+use App\Models\ProcurementSupplierOrder;
+use App\Models\ProcurementSupplierOrderAmendment;
+use App\Models\ProcurementSupplierOrderLine;
 use App\Models\Variant;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -24,7 +24,9 @@ final class SupplierOrderService
         if ($variant->product?->is_bundle === true) {
             throw ValidationException::withMessages(['sku' => 'Stack products cannot be added to procurement orders.']);
         }
-        if (app(SupplierReceivingEligibility::class)->isBead($variant)) app(SupplierReceivingEligibility::class)->assertVariant($variant);
+        if (app(SupplierReceivingEligibility::class)->isBead($variant)) {
+            app(SupplierReceivingEligibility::class)->assertVariant($variant);
+        }
 
         $orderNumber = trim($orderNumber);
         if ($orderNumber === '') {
@@ -213,10 +215,11 @@ final class SupplierOrderService
         }
     }
 
-    public function amendLine(ProcurementSupplierOrderLine $line, array $data, ?int $userId = null, ?string $reason = null): ProcurementSupplierOrderLine
+    public function amendLine(ProcurementSupplierOrderLine $line, array $data, ?int $userId = null, ?string $reason = null, ?string $expectedUpdatedAt = null): ProcurementSupplierOrderLine
     {
-        return DB::transaction(function () use ($line, $data, $userId, $reason): ProcurementSupplierOrderLine {
+        return DB::transaction(function () use ($line, $data, $userId, $reason, $expectedUpdatedAt): ProcurementSupplierOrderLine {
             $locked = ProcurementSupplierOrderLine::query()->with('order')->lockForUpdate()->findOrFail($line->id);
+            $this->guardFresh($locked, $expectedUpdatedAt);
             if ($locked->status !== 'open') {
                 throw ValidationException::withMessages(['status' => 'Only open supplier order lines can be amended.']);
             }
@@ -267,6 +270,81 @@ final class SupplierOrderService
 
             return $locked->fresh(['order', 'receipts']);
         });
+    }
+
+    public function cancelOutstanding(ProcurementSupplierOrderLine $line, ?int $userId = null, ?string $reason = null, ?string $expectedUpdatedAt = null, string $source = 'cms:order-cancelled'): ProcurementSupplierOrderLine
+    {
+        $reason = trim((string) $reason);
+        if ($reason === '') {
+            throw ValidationException::withMessages(['reason' => 'A reason is required to cancel outstanding quantity.']);
+        }
+
+        return DB::transaction(function () use ($line, $userId, $reason, $expectedUpdatedAt, $source): ProcurementSupplierOrderLine {
+            $locked = ProcurementSupplierOrderLine::query()->with('order')->lockForUpdate()->findOrFail($line->id);
+            $this->guardFresh($locked, $expectedUpdatedAt);
+            if ($locked->status !== 'open') {
+                throw ValidationException::withMessages(['status' => 'Only open supplier order lines can be cancelled.']);
+            }
+            if ($locked->quantity_staged > 0 || $locked->quantity_uncertain > 0) {
+                throw ValidationException::withMessages(['status' => 'A receipt is still pending, processing, or waiting for manual review. Resolve it before cancelling outstanding quantity.']);
+            }
+
+            $received = (int) $locked->receipts()->where('status', 'succeeded')->sum('quantity_received');
+            $outstanding = max(0, (int) $locked->quantity_ordered - $received);
+            if ($outstanding <= 0) {
+                throw ValidationException::withMessages(['status' => 'This line has no outstanding quantity to cancel.']);
+            }
+
+            $previousStatus = (string) $locked->status;
+            $locked->forceFill([
+                'status' => 'cancelled',
+                'cancelled_at' => now(),
+                'updated_by' => $userId,
+            ])->save();
+
+            foreach ([
+                'status' => [$previousStatus, 'cancelled'],
+                'quantity_outstanding' => [(string) $outstanding, '0'],
+            ] as $field => [$old, $new]) {
+                ProcurementSupplierOrderAmendment::query()->create([
+                    'supplier_order_id' => $locked->supplier_order_id,
+                    'supplier_order_line_id' => $locked->id,
+                    'amended_by' => $userId,
+                    'field' => $field,
+                    'old_value' => $old,
+                    'new_value' => $new,
+                    'reason' => $reason,
+                ]);
+            }
+
+            if ($locked->variant_id) {
+                $this->summary->refreshVariant($locked->variant, $userId, $source);
+            }
+
+            return $locked->fresh(['order', 'receipts']);
+        });
+    }
+
+    private function guardFresh(ProcurementSupplierOrderLine $line, ?string $expectedUpdatedAt): void
+    {
+        if ($expectedUpdatedAt === null || trim($expectedUpdatedAt) === '') {
+            return;
+        }
+
+        $actual = $line->updated_at?->clone()->timezone((string) config('app.timezone'))->format('Y-m-d H:i:s');
+        try {
+            $expected = Carbon::parse($expectedUpdatedAt)->timezone((string) config('app.timezone'))->format('Y-m-d H:i:s');
+        } catch (\Throwable) {
+            throw ValidationException::withMessages([
+                'eta_date' => 'This purchase order line could not be verified. Refresh the page and try again.',
+            ]);
+        }
+
+        if ($actual !== $expected) {
+            throw ValidationException::withMessages([
+                'eta_date' => 'This purchase order line was updated by someone else. Refresh the page and try again.',
+            ]);
+        }
     }
 
     private function draftMirrorsVariant(NewProductDraft $draft, $variants): bool

@@ -45,7 +45,7 @@ final class StackInventoryAuditService
             $status = 'Component unavailable';
             $available = $blocked['available_quantity'] ?? 'unknown';
             $reason = "{$blocked['title']} · Shopify status {$blocked['product_status']} · {$available} available · {$blocked['quantity_per_stack']} needed";
-        } elseif ($components !== [] && !$unknown && !isset($live['error'])) {
+        } elseif ($components !== [] && ! $unknown && ! isset($live['error'])) {
             if (strtoupper($live['product_status']) !== 'ACTIVE' || $live['available_for_sale'] === false) {
                 $status = 'Ready · Shopify unavailable';
                 $reason = 'Components are available. Shopify reports the parent stack as unavailable.';
@@ -72,11 +72,11 @@ final class StackInventoryAuditService
     private function observeProduct(?Product $product): array
     {
         $variant = $product?->variants->sortBy('id')->first();
-        if (!$variant || blank($product->shopify_id) || blank($variant->shopify_id)) {
+        if (! $variant || blank($product->shopify_id) || blank($variant->shopify_id)) {
             return ['error' => 'Missing Shopify product or variant link.'];
         }
 
-        if (!array_key_exists($product->id, $this->shopifyObservations)) {
+        if (! array_key_exists($product->id, $this->shopifyObservations)) {
             try {
                 $observed = app(ProductInventorySyncService::class)->observeVariantInventory($product, $variant);
                 $this->shopifyObservations[$product->id] = filled($observed['product_status']) ? $observed
@@ -218,13 +218,7 @@ final class StackInventoryAuditService
 
     private function quantityPerStack(NewProductDraft $stack, int $productId): int
     {
-        foreach ((array) $stack->bundle_component_quantities as $row) {
-            if (is_array($row) && (int) ($row['product_id'] ?? 0) === $productId) {
-                return max(1, (int) ($row['quantity'] ?? 1));
-            }
-        }
-
-        return 1;
+        return $stack->configuredStackComponentQuantities()[$productId] ?? 1;
     }
 
     private function product(int $productId): ?Product

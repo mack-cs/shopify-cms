@@ -93,6 +93,7 @@ class AdminPanelProvider extends PanelProvider
                 NavigationGroup::make('Product Data'),
                 NavigationGroup::make('Catalog'),
                 NavigationGroup::make('Inventory'),
+                NavigationGroup::make('Procurement'),
                 NavigationGroup::make('Configurations'),
                 NavigationGroup::make('Content'),
                 NavigationGroup::make('SEO'),

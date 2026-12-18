@@ -5,13 +5,16 @@ namespace App\Models;
 use App\Services\CategoryTypeMap;
 use App\Services\HeaderStore;
 use App\Services\NewInTagService;
+use App\Services\ProductTagProvenanceService;
 use App\Services\SaleTagService;
+use App\Services\StackSynchronizationBoundary;
 use App\Services\TagNormalizer;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 
@@ -41,7 +44,7 @@ class NewProductDraft extends Model
     {
         $held = null;
         if ($this->isDirty('bundle_product_ids') || (! $this->exists && filled($this->bundle_product_ids))) {
-            $held = app(\App\Services\StackSynchronizationBoundary::class)->prepareMembershipWrite($this);
+            $held = app(StackSynchronizationBoundary::class)->prepareMembershipWrite($this);
         }
         try {
             return parent::save($options);
@@ -222,7 +225,7 @@ class NewProductDraft extends Model
             if (! $draft->wasRecentlyCreated && ! $draft->wasChanged('tags')) {
                 return;
             }
-            app(\App\Services\ProductTagProvenanceService::class)->syncDraft($draft);
+            app(ProductTagProvenanceService::class)->syncDraft($draft);
         });
     }
 
@@ -447,16 +450,22 @@ class NewProductDraft extends Model
      */
     public function configuredStackComponentQuantities(): array
     {
-        $quantities = collect((array) $this->bundle_component_quantities)->mapWithKeys(function (mixed $row): array {
+        $quantities = [];
+        foreach ((array) $this->bundle_component_quantities as $row) {
             $productId = is_array($row) ? (int) ($row['product_id'] ?? 0) : 0;
-
-            return $productId > 0 ? [$productId => max(1, (int) ($row['quantity'] ?? 1))] : [];
-        });
+            if ($productId > 0) {
+                $quantities[$productId] = ($quantities[$productId] ?? 0) + max(1, (int) ($row['quantity'] ?? 1));
+            }
+        }
         $configured = [];
         foreach ((array) $this->bundle_product_ids as $productId) {
             if ((int) $productId > 0) {
-                $configured[(int) $productId] = (int) ($quantities[(int) $productId] ?? 1);
+                $configured[(int) $productId] = ($configured[(int) $productId] ?? 0) + 1;
             }
+        }
+
+        foreach ($configured as $productId => $quantity) {
+            $configured[$productId] = max($quantity, $quantities[$productId] ?? 0);
         }
 
         return $configured;
@@ -513,8 +522,8 @@ class NewProductDraft extends Model
         return null;
     }
 
-    /** @return \Illuminate\Support\Collection<int, self> */
-    private static function configuredStackCandidates(string $column, string $value): \Illuminate\Support\Collection
+    /** @return Collection<int, self> */
+    private static function configuredStackCandidates(string $column, string $value): Collection
     {
         return self::query()
             ->where($column, $value)

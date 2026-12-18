@@ -21,12 +21,13 @@ final class StackSellabilityShopifyPushService
     }
 
     /**
-     * @param array<string, mixed> $summary
+     * @param  array<string, mixed>  $summary
      * @return array<string, mixed>
      */
     public function queuePushForChangedStacks(array $summary, ?int $userId = null): array
     {
-        $changes = collect($summary['changes'] ?? [])->filter(fn ($change): bool => is_array($change));
+        $changes = collect($summary['changes'] ?? [])
+            ->filter(fn ($change): bool => is_array($change) && empty($change['shopify_verified']));
         $productIds = $changes
             ->map(fn (array $change): int => (int) data_get($change, 'stack.product_id', 0))
             ->filter(fn (int $productId): bool => $productId > 0)
@@ -66,7 +67,7 @@ final class StackSellabilityShopifyPushService
             $variantIds,
             'push',
             $userId,
-            'stack_sellability_' . now()->format('YmdHis'),
+            'stack_sellability_'.now()->format('YmdHis'),
         );
 
         return array_merge($summary, [

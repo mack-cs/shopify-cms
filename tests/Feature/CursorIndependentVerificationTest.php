@@ -1,5 +1,6 @@
 <?php
 
+use App\Enums\PermissionEnum;
 use App\Jobs\DailyShopifyInventoryRefreshJob;
 use App\Jobs\InventorySyncJob;
 use App\Jobs\ProcessSupplierReceiptJob;
@@ -11,20 +12,29 @@ use App\Models\Product;
 use App\Models\User;
 use App\Models\Variant;
 use App\Services\EngravedBeads\EngravedBeadMutationGuard;
+use App\Services\GoogleSheets\ProcurementSheetSyncService;
 use App\Services\InventoryAdjustmentApprovalService;
 use App\Services\InventoryLevelReconciliation;
 use App\Services\Procurement\SupplierOrderService;
+use App\Services\Procurement\SupplierOrderSummaryService;
 use App\Services\Procurement\SupplierReceiptService;
 use App\Services\ProductInventorySyncService;
+use App\Services\Shopify\ShopifyInventoryAdjustmentService;
 use App\Services\ShopifyApiClient;
 use App\Services\StackBundleSellabilityService;
 use App\Services\StackSellabilityShopifyPushService;
 use App\Services\StackSellabilitySlackNotifier;
+use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\Factory;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Validation\ValidationException;
 
 uses(RefreshDatabase::class);
 require_once __DIR__.'/../Support/InventoryAuthorizationFixture.php';
@@ -145,7 +155,7 @@ function cursorShopifyConfig(): void
 
 function cursorReplaceHttp(callable $callback): void
 {
-    $factory = new \Illuminate\Http\Client\Factory;
+    $factory = new Factory;
     Http::swap($factory);
     $factory->fake($callback);
 }
@@ -246,7 +256,7 @@ it('does not restore a zero stack from a non-throwing incomplete component read'
     expect($records['componentVariant']->fresh()->inventory_qty)->toBe(5)
         ->and($stack->inventory_tracked)->toBeTrue()
         ->and($stack->inventory_qty)->toBe(0)
-        ->and(\Illuminate\Support\Facades\DB::table('inventory_reconciliations')
+        ->and(DB::table('inventory_reconciliations')
             ->where('inventory_item_id', $records['componentVariant']->shopify_inventory_item_id)
             ->exists())->toBeTrue();
 });
@@ -391,7 +401,7 @@ it('sends an approved tracked quantity with compare-and-set and blocks a lost re
         try {
             (new InventorySyncJob([$lost->id], 'push', $reviewer->id, $lostRequest->sync_batch_id))
                 ->handle(app(ProductInventorySyncService::class), $service);
-        } catch (\Throwable $exception) {
+        } catch (Throwable $exception) {
             $messages[] = $exception->getMessage();
         }
     };
@@ -436,7 +446,7 @@ it('refuses a stale quantity and a multi-location aggregate', function (): void 
     try {
         (new InventorySyncJob([$stale->id], 'push', $reviewer->id, $staleRequest->sync_batch_id))
             ->handle(app(ProductInventorySyncService::class), $service);
-    } catch (\Throwable $exception) {
+    } catch (Throwable $exception) {
         $staleMessage = $exception->getMessage();
     }
     expect($writes)->toBe(0)
@@ -462,7 +472,7 @@ it('refuses a stale quantity and a multi-location aggregate', function (): void 
 it('keeps duplicate webhook intent and routes receipts away from the claimed receipt queue', function (): void {
     app(InventoryLevelReconciliation::class)->record('123');
     app(InventoryLevelReconciliation::class)->record('123');
-    $row = \Illuminate\Support\Facades\DB::table('inventory_reconciliations')->where('inventory_item_id', '123')->first();
+    $row = DB::table('inventory_reconciliations')->where('inventory_item_id', '123')->first();
     expect((int) $row->version)->toBe(2)->and((int) $row->processed_version)->toBe(0);
 
     $routed = (new ProcessSupplierReceiptJob(1))->onQueue('procurement');
@@ -539,7 +549,7 @@ function cursorRunDaily(): void
     );
 }
 
-function cursorStackResponse(array $records): \Illuminate\Http\Client\Response
+function cursorStackResponse(array $records): Response
 {
     return Http::response(['data' => ['product' => [
         'id' => $records['stack']->shopify_id,
@@ -609,7 +619,7 @@ it('keeps a previously unsellable stack unsellable for every incomplete componen
         } elseif ($mode === 'pagination') {
             $product['variants']['pageInfo'] = ['hasNextPage' => true];
         } elseif ($mode === 'timeout') {
-            throw new \Illuminate\Http\Client\ConnectionException('timed out');
+            throw new ConnectionException('timed out');
         } elseif ($mode === 'malformed') {
             return Http::response(['errors' => [['message' => 'malformed inventory payload']]]);
         }
@@ -622,7 +632,7 @@ it('keeps a previously unsellable stack unsellable for every incomplete componen
     expect($component->fresh()->inventory_qty)->toBe(5)
         ->and($records['stackVariant']->fresh()->inventory_tracked)->toBeTrue()
         ->and($records['stackVariant']->fresh()->inventory_qty)->toBe(0)
-        ->and(\Illuminate\Support\Facades\DB::table('inventory_reconciliations')
+        ->and(DB::table('inventory_reconciliations')
             ->where('inventory_item_id', $component->shopify_inventory_item_id)->exists())->toBeTrue();
 })->with([
     'empty variants' => ['empty'],
@@ -640,13 +650,17 @@ it('restores a stack only after a later refresh confirms component stock', funct
     Notification::fake();
     cursorShopifyConfig();
     $records = cursorStack(0, true);
-    Http::fake(function ($request) use ($records, $tracked, $quantity) {
+    $stackTracked = true;
+    Http::fake(function ($request) use ($records, $tracked, $quantity, &$stackTracked) {
+        if (str_contains($request['query'], 'mutation InventoryItemTrackingUpdate')) {
+            return cursorConfirmStackTrackingMutation($request, $records['stackVariant'], $stackTracked);
+        }
         $variant = ($request['variables']['id'] ?? null) === $records['component']->shopify_id
             ? $records['componentVariant']
             : $records['stackVariant'];
         $product = $variant->is($records['componentVariant']) ? $records['component'] : $records['stack'];
         $confirmed = $variant->is($records['componentVariant']) ? $quantity : 0;
-        $confirmedTracked = $variant->is($records['componentVariant']) ? $tracked : true;
+        $confirmedTracked = $variant->is($records['componentVariant']) ? $tracked : $stackTracked;
 
         return Http::response(['data' => ['product' => [
             'id' => $product->shopify_id,
@@ -654,6 +668,7 @@ it('restores a stack only after a later refresh confirms component stock', funct
             'variants' => ['nodes' => [[
                 'id' => $variant->shopify_id,
                 'sku' => $variant->sku,
+                'inventoryPolicy' => 'DENY',
                 'inventoryQuantity' => $confirmed,
                 'inventoryItem' => [
                     'id' => $variant->shopify_inventory_item_id,
@@ -673,7 +688,8 @@ it('restores a stack only after a later refresh confirms component stock', funct
     cursorRunDaily();
 
     $stack = $records['stackVariant']->fresh();
-    expect($records['componentVariant']->fresh()->inventory_tracked)->toBe($tracked);
+    expect($records['componentVariant']->fresh()->inventory_tracked)->toBe($tracked)
+        ->and($stackTracked)->toBe(! $sellable);
     if ($sellable) {
         expect($stack->inventory_tracked)->toBeFalse()->and($stack->inventory_qty)->toBeNull();
     } else {
@@ -695,7 +711,11 @@ it('recovers stack sellability when a complete refresh follows an incomplete one
     expect($records['stackVariant']->fresh()->inventory_tracked)->toBeTrue()
         ->and($records['stackVariant']->fresh()->inventory_qty)->toBe(0);
 
-    cursorReplaceHttp(function ($request) use ($records) {
+    $stackTracked = true;
+    cursorReplaceHttp(function ($request) use ($records, &$stackTracked) {
+        if (str_contains($request['query'], 'mutation InventoryItemTrackingUpdate')) {
+            return cursorConfirmStackTrackingMutation($request, $records['stackVariant'], $stackTracked);
+        }
         $variant = ($request['variables']['id'] ?? null) === $records['component']->shopify_id
             ? $records['componentVariant'] : $records['stackVariant'];
         $product = $variant->is($records['componentVariant']) ? $records['component'] : $records['stack'];
@@ -707,10 +727,11 @@ it('recovers stack sellability when a complete refresh follows an incomplete one
             'variants' => ['nodes' => [[
                 'id' => $variant->shopify_id,
                 'sku' => $variant->sku,
+                'inventoryPolicy' => 'DENY',
                 'inventoryQuantity' => $quantity,
                 'inventoryItem' => [
                     'id' => $variant->shopify_inventory_item_id,
-                    'tracked' => true,
+                    'tracked' => $variant->is($records['componentVariant']) || $stackTracked,
                     'inventoryLevels' => ['nodes' => [[
                         'location' => ['id' => 'gid://shopify/Location/1'],
                         'quantities' => [
@@ -725,9 +746,21 @@ it('recovers stack sellability when a complete refresh follows an incomplete one
     cursorRunDaily();
 
     expect($records['componentVariant']->fresh()->inventory_qty)->toBe(4)
+        ->and($stackTracked)->toBeFalse()
         ->and($records['stackVariant']->fresh()->inventory_tracked)->toBeFalse()
         ->and($records['stackVariant']->fresh()->inventory_qty)->toBeNull();
 });
+
+function cursorConfirmStackTrackingMutation($request, Variant $stack, bool &$tracked): Response|PromiseInterface
+{
+    expect($request['variables']['inventoryItemId'])->toBe($stack->shopify_inventory_item_id);
+    $tracked = $request['variables']['tracked'];
+
+    return Http::response(['data' => ['inventoryItemUpdate' => [
+        'inventoryItem' => ['id' => $stack->shopify_inventory_item_id, 'tracked' => $tracked],
+        'userErrors' => [],
+    ]]]);
+}
 
 function cursorConfirmedInventory(Variant $variant, bool $tracked, ?int $onHand): array
 {
@@ -793,7 +826,7 @@ it('does not apply an approval when publication is rejected, partial, or unautho
         'reason' => 'Must be confirmed',
     ]], $requester->id, $reviewer->id), $reviewer->id, false);
     if ($mode === 'permission') {
-        $reviewer->revokePermissionTo(\App\Enums\PermissionEnum::InventoryUpdate->value);
+        $reviewer->revokePermissionTo(PermissionEnum::InventoryUpdate->value);
     }
     $mutations = 0;
     Http::fake(function ($request) use ($variant, $mode, &$mutations) {
@@ -821,7 +854,7 @@ it('does not apply an approval when publication is rejected, partial, or unautho
     try {
         (new InventorySyncJob([$variant->id], 'push', $reviewer->id, $approved->sync_batch_id))
             ->handle(app(ProductInventorySyncService::class), $service);
-    } catch (\Throwable $exception) {
+    } catch (Throwable $exception) {
         $caught = $exception;
     }
 
@@ -955,16 +988,16 @@ it('applies one supplier receipt once and quarantines an uncertain delivery', fu
     });
     $job = new ProcessSupplierReceiptJob($receipt->id);
     $job->handle(
-        app(\App\Services\Shopify\ShopifyInventoryAdjustmentService::class),
+        app(ShopifyInventoryAdjustmentService::class),
         app(ProductInventorySyncService::class),
-        app(\App\Services\Procurement\SupplierOrderSummaryService::class),
-        app(\App\Services\GoogleSheets\ProcurementSheetSyncService::class),
+        app(SupplierOrderSummaryService::class),
+        app(ProcurementSheetSyncService::class),
     );
     $job->handle(
-        app(\App\Services\Shopify\ShopifyInventoryAdjustmentService::class),
+        app(ShopifyInventoryAdjustmentService::class),
         app(ProductInventorySyncService::class),
-        app(\App\Services\Procurement\SupplierOrderSummaryService::class),
-        app(\App\Services\GoogleSheets\ProcurementSheetSyncService::class),
+        app(SupplierOrderSummaryService::class),
+        app(ProcurementSheetSyncService::class),
     );
     expect($adjustments)->toBe(1)
         ->and($key)->toBe(hash('sha256', 'inventory-adjust:'.$receipt->shopify_reference_uri))
@@ -978,18 +1011,18 @@ it('applies one supplier receipt once and quarantines an uncertain delivery', fu
         return Http::response('', 200);
     });
     expect(fn () => (new ProcessSupplierReceiptJob($lost->id))->handle(
-        app(\App\Services\Shopify\ShopifyInventoryAdjustmentService::class),
+        app(ShopifyInventoryAdjustmentService::class),
         app(ProductInventorySyncService::class),
-        app(\App\Services\Procurement\SupplierOrderSummaryService::class),
-        app(\App\Services\GoogleSheets\ProcurementSheetSyncService::class),
+        app(SupplierOrderSummaryService::class),
+        app(ProcurementSheetSyncService::class),
     ))->toThrow(RuntimeException::class);
     (new ProcessSupplierReceiptJob($lost->id))->handle(
-        app(\App\Services\Shopify\ShopifyInventoryAdjustmentService::class),
+        app(ShopifyInventoryAdjustmentService::class),
         app(ProductInventorySyncService::class),
-        app(\App\Services\Procurement\SupplierOrderSummaryService::class),
-        app(\App\Services\GoogleSheets\ProcurementSheetSyncService::class),
+        app(SupplierOrderSummaryService::class),
+        app(ProcurementSheetSyncService::class),
     );
     expect($lostCalls)->toBe(1)
         ->and($lost->fresh()->status)->toBe('manual_review')
-        ->and(fn () => app(SupplierReceiptService::class)->create($line, 1, 'cursor-replacement', dispatch: false))->toThrow(\Illuminate\Validation\ValidationException::class);
+        ->and(fn () => app(SupplierReceiptService::class)->create($line, 1, 'cursor-replacement', dispatch: false))->toThrow(ValidationException::class);
 });

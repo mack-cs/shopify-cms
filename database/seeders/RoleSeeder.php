@@ -24,8 +24,6 @@ class RoleSeeder extends Seeder
         }
 
         $allPermissions = array_map(fn ($p) => $p->value, PermissionEnum::cases());
-
-        // ── SuperAdmin → everything ────────────────────
         $roles['SuperAdmin']->syncPermissions($allPermissions);
 
         $roles['Admin']->syncPermissions([
@@ -52,6 +50,6 @@ class RoleSeeder extends Seeder
 
             PermissionEnum::AuditViewLogs->value,
         ]);
-      
+
     }
 }

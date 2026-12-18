@@ -2,14 +2,17 @@
 
 namespace App\Jobs;
 
-use App\Models\Variant;
+use App\Models\InventoryAdjustmentRequest;
 use App\Models\InventoryPushCancellation;
-use App\Services\InventoryPendingPushCancellation;
+use App\Models\Variant;
 use App\Services\AdminNotification;
+use App\Services\InventoryAccessService;
 use App\Services\InventoryAdjustmentApprovalService;
+use App\Services\InventoryPendingPushCancellation;
 use App\Services\ProductInventorySyncService;
 use Filament\Notifications\Notification;
 use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
@@ -17,7 +20,7 @@ use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 
-class InventorySyncJob implements ShouldQueue, \Illuminate\Contracts\Queue\ShouldBeUnique
+class InventorySyncJob implements ShouldBeUnique, ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
@@ -33,11 +36,12 @@ class InventorySyncJob implements ShouldQueue, \Illuminate\Contracts\Queue\Shoul
     {
         $ids = $this->variantIds;
         sort($ids);
+
         return $this->mode.':'.$this->syncBatchId.':'.hash('sha256', json_encode($ids));
     }
 
     /**
-     * @param array<int, int> $variantIds
+     * @param  array<int, int>  $variantIds
      */
     public function __construct(
         public array $variantIds,
@@ -86,21 +90,26 @@ class InventorySyncJob implements ShouldQueue, \Illuminate\Contracts\Queue\Shoul
         if ($this->mode === 'push' && ! str_starts_with((string) $this->syncBatchId, 'stack_sellability_')) {
             if (str_starts_with((string) $this->syncBatchId, 'inventory_approval_')) {
                 $request = $approvals->authorizeBatch($this->syncBatchId, $this->variantIds, $this->userId);
-                if ($request->status === \App\Models\InventoryAdjustmentRequest::STATUS_APPLIED) return;
+                if ($request->status === InventoryAdjustmentRequest::STATUS_APPLIED) {
+                    return;
+                }
             } else {
-                app(\App\Services\InventoryAccessService::class)->authorizeInventory($this->userId);
+                app(InventoryAccessService::class)->authorizeInventory($this->userId);
             }
         }
         $variants = Variant::query()
             ->whereIn('id', array_values(array_unique(array_map('intval', $this->variantIds))))
             ->get();
 
-        if (!$variants instanceof Collection || $variants->isEmpty()) {
+        if (! $variants instanceof Collection || $variants->isEmpty()) {
             return;
         }
 
         // Legacy serialized automatic pushes did not persist their retry intent locally.
         if ($this->mode === 'push' && str_starts_with((string) $this->syncBatchId, 'stack_sellability_')) {
+            $variants = $variants->reject(fn (Variant $variant): bool => in_array($variant->inventory_sync_batch_id, [
+                'stack_sellability_live_pending', 'stack_sellability_live',
+            ], true));
             foreach ($variants as $variant) {
                 if ($variant->inventory_local_dirty && $variant->product?->is_bundle) {
                     $variant->forceFill(['inventory_sync_batch_id' => 'stack_sellability_pending'])->saveQuietly();
@@ -137,36 +146,36 @@ class InventorySyncJob implements ShouldQueue, \Illuminate\Contracts\Queue\Shoul
     }
 
     /**
-     * @param Collection<int, Variant> $variants
-     * @param array<string, mixed> $result
+     * @param  Collection<int, Variant>  $variants
+     * @param  array<string, mixed>  $result
      */
     private function notify(Collection $variants, array $result): void
     {
-        if (!$this->userId) {
+        if (! $this->userId) {
             return;
         }
 
         $parts = [];
-        $parts[] = 'Variants: ' . $variants->count() . '.';
+        $parts[] = 'Variants: '.$variants->count().'.';
 
         if (($result['synced'] ?? 0) > 0) {
-            $parts[] = 'Synced ' . (int) $result['synced'] . '.';
+            $parts[] = 'Synced '.(int) $result['synced'].'.';
         }
 
         if (($result['refreshed'] ?? 0) > 0) {
-            $parts[] = 'Refreshed ' . (int) $result['refreshed'] . '.';
+            $parts[] = 'Refreshed '.(int) $result['refreshed'].'.';
         }
 
         if (($result['failed'] ?? 0) > 0) {
-            $parts[] = 'Failed ' . (int) $result['failed'] . '.';
+            $parts[] = 'Failed '.(int) $result['failed'].'.';
         }
 
-        if (!empty($result['warnings'])) {
-            $parts[] = 'Warnings: ' . implode(' | ', array_slice($result['warnings'], 0, 3));
+        if (! empty($result['warnings'])) {
+            $parts[] = 'Warnings: '.implode(' | ', array_slice($result['warnings'], 0, 3));
         }
 
-        if (!empty($result['failures'])) {
-            $parts[] = 'Errors: ' . implode(' | ', array_slice($result['failures'], 0, 2));
+        if (! empty($result['failures'])) {
+            $parts[] = 'Errors: '.implode(' | ', array_slice($result['failures'], 0, 2));
         }
 
         $notification = Notification::make()

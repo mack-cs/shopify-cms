@@ -2,15 +2,22 @@
 
 namespace App\Services;
 
+use App\Exceptions\InventoryMutationRejectedException;
 use App\Models\ChangeLog;
+use App\Models\InventoryAdjustmentRequest;
 use App\Models\InventoryAdjustmentRequestItem;
+use App\Models\InventoryWriteIntent;
 use App\Models\NewProductDraft;
 use App\Models\Product;
 use App\Models\ProductInventorySnapshot;
 use App\Models\Variant;
+use App\Services\EngravedBeads\EngravedBeadMutationGuard;
 use App\Services\Inventory\InventoryAuditContext;
 use App\Services\Inventory\InventoryAuditRecorder;
+use App\Services\Shopify\ShopifyRateLimitException;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 final class ProductInventorySyncService
@@ -19,11 +26,10 @@ final class ProductInventorySyncService
         private readonly ShopifyApiClient $client,
         private readonly ComplementaryDependencyService $dependencyService,
         private readonly ProductShopifyUpdater $shopifyUpdater,
-    ) {
-    }
+    ) {}
 
     /**
-     * @param Collection<int, Variant> $variants
+     * @param  Collection<int, Variant>  $variants
      * @return array{
      *   synced:int,
      *   refreshed:int,
@@ -32,16 +38,20 @@ final class ProductInventorySyncService
      *   failures:array<int, string>
      * }
      */
-    public function syncVariants(Collection $variants, ?int $userId = null, ?string $syncBatchId = null): array
+    public function syncVariants(Collection $variants, ?int $userId = null, ?string $syncBatchId = null, ?bool $stackTarget = null): array
     {
         if (str_starts_with((string) $syncBatchId, 'inventory_approval_')) {
             app(InventoryAdjustmentApprovalService::class)->authorizeBatch($syncBatchId, $variants->pluck('id')->all(), $userId);
+        } elseif ($syncBatchId === 'stack_sellability_live') {
+            abort_if($stackTarget === null, 403, 'Live sellability requires an explicit tracking target.');
+            abort_if($variants->contains(fn (Variant $variant): bool => ! NewProductDraft::configuredStackMatching($variant)),
+                403, 'Live sellability only authorizes products with configured stack components.');
         } elseif (str_starts_with((string) $syncBatchId, 'stack_sellability_')) {
             abort_if($variants->contains(fn ($v) => ! $v->product?->is_bundle), 403, 'Automatic sellability only authorizes stacks.');
         } else {
             app(InventoryAccessService::class)->authorizeInventory($userId);
-            abort_if(InventoryAdjustmentRequestItem::whereIn('variant_id',$variants->pluck('id'))
-                ->whereHas('request',fn($q)=>$q->whereIn('status',[\App\Models\InventoryAdjustmentRequest::STATUS_PENDING_APPROVAL,\App\Models\InventoryAdjustmentRequest::STATUS_APPROVED]))->exists(),403,'Use the approved inventory request job for these items.');
+            abort_if(InventoryAdjustmentRequestItem::whereIn('variant_id', $variants->pluck('id'))
+                ->whereHas('request', fn ($q) => $q->whereIn('status', [InventoryAdjustmentRequest::STATUS_PENDING_APPROVAL, InventoryAdjustmentRequest::STATUS_APPROVED]))->exists(), 403, 'Use the approved inventory request job for these items.');
         }
         $synced = 0;
         $failed = 0;
@@ -54,13 +64,13 @@ final class ProductInventorySyncService
 
         foreach ($variantsByProduct as $productId => $group) {
             $product = Product::find((int) $productId);
-            if (!$product instanceof Product) {
+            if (! $product instanceof Product) {
                 continue;
             }
 
             try {
                 $permanentFailures = [];
-                $this->syncProductVariants($product, $group->values(), $syncBatchId, $userId, $warnings, $permanentFailures);
+                $this->syncProductVariants($product, $group->values(), $syncBatchId, $userId, $warnings, $permanentFailures, $stackTarget);
                 foreach ($permanentFailures as $failure) {
                     $failed++;
                     $failures[] = $failure;
@@ -87,7 +97,7 @@ final class ProductInventorySyncService
     }
 
     /**
-     * @param Collection<int, Variant> $variants
+     * @param  Collection<int, Variant>  $variants
      * @return array{
      *   synced:int,
      *   refreshed:int,
@@ -109,7 +119,7 @@ final class ProductInventorySyncService
 
         foreach ($variantsByProduct as $productId => $group) {
             $product = Product::find((int) $productId);
-            if (!$product instanceof Product) {
+            if (! $product instanceof Product) {
                 continue;
             }
 
@@ -145,12 +155,12 @@ final class ProductInventorySyncService
      *   failures:array<int, string>
      * }
      */
-    public function refreshProduct(Product $product, ?int $userId = null): array
+    public function refreshProduct(Product $product, ?int $userId = null, bool $requireStatus = false): array
     {
         $variants = $product->variants()->orderBy('id')->get();
 
         try {
-            $this->refreshProductVariants($product, $variants, $userId);
+            $this->refreshProductVariants($product, $variants, $userId, $requireStatus);
 
             return [
                 'synced' => 0,
@@ -173,7 +183,7 @@ final class ProductInventorySyncService
     }
 
     /** Read a variant from Shopify without changing the local inventory intent. */
-    public function observeVariantInventory(Product $product, Variant $variant): array
+    public function observeVariantInventory(Product $product, Variant $variant, bool $includeLocationAvailability = false): array
     {
         $details = $this->shopifyProductInventoryDetails($product);
         $remote = $this->matchRemoteVariant($variant, collect(data_get($details, 'variants.nodes', [])));
@@ -185,18 +195,98 @@ final class ProductInventorySyncService
             throw new \RuntimeException('Shopify did not confirm the stack variant identity.');
         }
 
+        return $this->variantInventoryObservation($remote, $details['status'] ?? null, $includeLocationAvailability);
+    }
+
+    /** @param Collection<string, Variant> $variants */
+    public function observeStackInventoryBatch(Collection $variants, bool $includeLocations): array
+    {
+        $locationFields = $includeLocations ? <<<'GQL'
+            inventoryLevels(first: 20) {
+                pageInfo { hasNextPage }
+                nodes { location { id } quantities(names: ["available"]) { name quantity } }
+            }
+            GQL : '';
+        $query = <<<GQL
+            query StackSellabilityInventory(\$ids: [ID!]!) {
+                nodes(ids: \$ids) {
+                    ... on ProductVariant {
+                        id inventoryQuantity inventoryPolicy availableForSale
+                        product { id status }
+                        inventoryItem { id tracked {$locationFields} }
+                    }
+                }
+            }
+            GQL;
+
+        $data = $this->client->graphql($query, ['ids' => $variants->keys()->all()], observeCost: function (array $cost): void {
+            logger()->debug('Periodic Shopify inventory query cost', [
+                'requested' => $cost['requestedQueryCost'] ?? null,
+                'actual' => $cost['actualQueryCost'] ?? null,
+            ]);
+            $throttle = $cost['throttleStatus'] ?? [];
+            $restoreRate = (float) ($throttle['restoreRate'] ?? 0);
+            if ($restoreRate > 0) {
+                $reserve = min(500, (float) ($throttle['maximumAvailable'] ?? 0) / 2);
+                $shortfall = $reserve - (float) ($throttle['currentlyAvailable'] ?? 0);
+                if ($shortfall > 0) {
+                    usleep((int) (min(5, $shortfall / $restoreRate) * 1_000_000));
+                }
+            }
+        }, maxInlineThrottleSeconds: 5);
+        $observations = [];
+        foreach ($data['nodes'] ?? [] as $remote) {
+            $variant = $variants->get($remote['id'] ?? '');
+            $status = data_get($remote, 'product.status');
+            if (! $variant || blank($status) || data_get($remote, 'product.id') !== $variant->product->shopify_id) {
+                continue;
+            }
+            try {
+                if ($includeLocations && data_get($remote, 'inventoryItem.inventoryLevels.pageInfo.hasNextPage') === true) {
+                    $observations[$variant->shopify_id] = $this->observeVariantInventory($variant->product, $variant, true);
+
+                    continue;
+                }
+                if ($includeLocations && (! is_bool($remote['availableForSale'] ?? null)
+                    || ! in_array($remote['inventoryPolicy'] ?? null, ['DENY', 'CONTINUE'], true)
+                    || ! is_array(data_get($remote, 'inventoryItem.inventoryLevels.nodes')))) {
+                    continue;
+                }
+                $this->assertRemoteInventoryReadComplete($variant, $remote);
+                $observations[$variant->shopify_id] = $this->variantInventoryObservation($remote, $status, $includeLocations);
+            } catch (\RuntimeException $exception) {
+                if ($exception instanceof ShopifyRateLimitException) {
+                    throw $exception;
+                }
+                logger()->warning('Incomplete Shopify stack inventory observation', [
+                    'variant_id' => $variant->id, 'error' => $exception->getMessage(),
+                ]);
+            }
+        }
+
+        return $observations;
+    }
+
+    private function variantInventoryObservation(array $remote, ?string $status, bool $includeLocationAvailability): array
+    {
         $tracked = (bool) data_get($remote, 'inventoryItem.tracked');
         $quantities = $this->inventoryQuantities($remote);
 
         return [
             'observed_at' => now()->toIso8601String(),
-            'product_status' => $details['status'] ?? null,
+            'product_status' => $status,
             'tracked' => $tracked,
+            'inventory_policy' => strtolower((string) ($remote['inventoryPolicy'] ?? '')),
+            'has_nonzero_location_stock' => $includeLocationAvailability && $tracked && collect($this->availableByLocation($remote))
+                ->contains(fn (int $quantity): bool => $quantity !== 0),
             'available_quantity' => $tracked
                 ? ($quantities['available']
                     ?? $this->normalizeRemoteInventoryQuantity($remote['inventoryQuantity'] ?? null))
                 : null,
             'on_hand_quantity' => $tracked ? ($quantities['on_hand'] ?? null) : null,
+            'committed_quantity' => $tracked ? ($quantities['committed'] ?? null) : null,
+            'location_count' => is_array(data_get($remote, 'inventoryItem.inventoryLevels.nodes'))
+                ? $this->inventoryLocationCount($remote) : null,
             'available_for_sale' => $remote['availableForSale'] ?? null,
         ];
     }
@@ -251,11 +341,11 @@ final class ProductInventorySyncService
     }
 
     /**
-     * @param Collection<int, Variant> $variants
-     * @param array<int, string> $warnings
-     * @param array<int, string> $permanentFailures
+     * @param  Collection<int, Variant>  $variants
+     * @param  array<int, string>  $warnings
+     * @param  array<int, string>  $permanentFailures
      */
-    private function syncProductVariants(Product $product, Collection $variants, ?string $syncBatchId, ?int $userId, array &$warnings, array &$permanentFailures): void
+    private function syncProductVariants(Product $product, Collection $variants, ?string $syncBatchId, ?int $userId, array &$warnings, array &$permanentFailures, ?bool $stackTarget): void
     {
         $replayBlocked = 'An inventory mutation has an uncertain outcome. Operator reconciliation is required; automatic replay is blocked.';
         $variants = $variants->filter(function ($variant) use (&$permanentFailures, $replayBlocked): bool {
@@ -271,7 +361,7 @@ final class ProductInventorySyncService
             return;
         }
 
-        app(\App\Services\EngravedBeads\EngravedBeadMutationGuard::class)->graphql('mutation InventoryPreflight',
+        app(EngravedBeadMutationGuard::class)->graphql('mutation InventoryPreflight',
             ['productId' => $product->shopify_id, 'variants' => $variants->map(fn ($variant) => [
                 'id' => $variant->shopify_id, 'inventoryItemId' => $variant->shopify_inventory_item_id,
             ])->all()]);
@@ -299,12 +389,12 @@ final class ProductInventorySyncService
             $warnings[] = "Skipped {$skippedUnknown} variant(s) with unknown inventory state and no local inventory change.";
         }
 
-        $hasParentStacks = !$product->is_bundle && NewProductDraft::query()
+        $hasParentStacks = $syncBatchId !== 'stack_sellability_live' && ! $product->is_bundle && NewProductDraft::query()
             ->whereJsonContains('bundle_product_ids', (int) $product->id)
             ->exists();
 
         foreach ($variantsToSync as $variant) {
-            if (!$variant instanceof Variant) {
+            if (! $variant instanceof Variant) {
                 continue;
             }
 
@@ -318,40 +408,50 @@ final class ProductInventorySyncService
                 throw new \RuntimeException("Missing Shopify inventory item for SKU '{$variant->sku}'.");
             }
 
-            $this->writeConfirmedInventory($product, $variant, $remoteVariant, $syncBatchId, $userId);
+            $this->writeConfirmedInventory($product, $variant, $remoteVariant, $syncBatchId, $userId, $stackTarget);
+            if ($syncBatchId === 'stack_sellability_live') {
+                continue;
+            }
             $this->markInventorySynced($variant, $syncBatchId);
             if ($hasParentStacks) {
                 app(InventoryLevelReconciliation::class)->record($inventoryItemId);
             }
         }
 
-        $this->refreshComplementaryParents($product, $userId, $warnings);
-        $this->refreshProductVariants($product->fresh(), $variants, $userId);
+        if ($syncBatchId !== 'stack_sellability_live') {
+            $this->refreshComplementaryParents($product, $userId, $warnings);
+            $this->refreshProductVariants($product->fresh(), $variants, $userId);
+        }
     }
 
-    private function writeConfirmedInventory(Product $product, Variant $variant, array $remote, ?string $batch, ?int $actor): void
+    private function writeConfirmedInventory(Product $product, Variant $variant, array $remote, ?string $batch, ?int $actor, ?bool $stackTarget): void
     {
         $item = $batch === null ? null : InventoryAdjustmentRequestItem::with('request')->where('variant_id', $variant->id)
             ->whereHas('request', fn ($q) => $q->where('sync_batch_id', $batch))->first();
-        if ($item && (int) data_get($item->shopify_update_result,'write_version',-1) !== (int) $variant->inventory_write_version) {
+        if ($item && (int) data_get($item->shopify_update_result, 'write_version', -1) !== (int) $variant->inventory_write_version) {
             throw new \RuntimeException('A newer inventory intent superseded this approval. Review before dispatching stock.');
         }
-        $tracked = $item ? $item->requested_inventory_tracked : $variant->inventory_tracked;
-        if ($tracked === null) throw new \RuntimeException('Unknown inventory tracking cannot authorize a write.');
-        $target = $item ? $item->requested_on_hand_quantity
-            : ($product->is_bundle ? $variant->inventory_qty : ($variant->current_on_hand_quantity ?? $variant->inventory_qty));
-        if ($tracked && $target === null) throw new \RuntimeException('Unknown on-hand quantity cannot authorize a write.');
-        if ($tracked && $this->inventoryLocationCount($remote) > 1) {
+        $tracked = $stackTarget ?? ($item ? $item->requested_inventory_tracked : $variant->inventory_tracked);
+        if ($tracked === null) {
+            throw new \RuntimeException('Unknown inventory tracking cannot authorize a write.');
+        }
+        $stackReconciliation = $batch === 'stack_sellability_live';
+        $target = $stackReconciliation ? ($tracked ? 0 : null) : ($item ? $item->requested_on_hand_quantity
+            : ($product->is_bundle ? $variant->inventory_qty : ($variant->current_on_hand_quantity ?? $variant->inventory_qty)));
+        if ($tracked && $target === null) {
+            throw new \RuntimeException('Unknown on-hand quantity cannot authorize a write.');
+        }
+        if ($tracked && ! $stackReconciliation && $this->inventoryLocationCount($remote) > 1) {
             throw new \RuntimeException('This physical count covers multiple inventory locations. A location-specific review is required; no aggregate quantity was written.');
         }
-        $location = $this->firstLocationId();
+        $location = $stackReconciliation ? null : $this->firstLocationId();
         $payload = ['tracked' => $tracked, 'target' => $target, 'location' => $location];
-        if (\App\Models\InventoryWriteIntent::where('intent_key',app(InventoryWriteIntents::class)->key($variant,$payload,$batch))->where('status','confirmed')->exists()) {
-            app(InventoryWriteIntents::class)->claim($variant,$payload,$batch);
-            if (data_get($remote, 'inventoryItem.tracked') !== $tracked
-                || ($tracked && $this->locationOnHand($remote, $location) !== (int) $target)) {
+        if (InventoryWriteIntent::where('intent_key', app(InventoryWriteIntents::class)->key($variant, $payload, $batch))->where('status', 'confirmed')->exists()) {
+            app(InventoryWriteIntents::class)->claim($variant, $payload, $batch);
+            if (! $this->inventoryWriteMatches($remote, $tracked, $location, $target, $stackReconciliation)) {
                 throw new \RuntimeException('Shopify has not confirmed the intended inventory state. Reconciliation is required.');
             }
+
             return;
         }
         $expected = $this->locationOnHand($remote, $location);
@@ -361,13 +461,15 @@ final class ProductInventorySyncService
             throw new \RuntimeException('Shopify stock changed since this count was requested. Review a new adjustment; no write was sent.');
         }
         $intent = app(InventoryWriteIntents::class)->claim($variant, $payload, $batch);
-        if ($intent->status === 'confirmed') return;
+        if ($intent->status === 'confirmed') {
+            return;
+        }
         $authorize = function () use ($batch, $variant, $actor): void {
             if ((int) Variant::whereKey($variant->id)->value('inventory_write_version') !== (int) $variant->inventory_write_version) {
                 throw new \RuntimeException('Inventory intent changed while Shopify was being read. No new mutation is authorized.');
             }
             if (str_starts_with((string) $batch, 'inventory_approval_')) {
-                app(InventoryAdjustmentApprovalService::class)->authorizeBatch($batch,[$variant->id],$actor);
+                app(InventoryAdjustmentApprovalService::class)->authorizeBatch($batch, [$variant->id], $actor);
             } elseif (! str_starts_with((string) $batch, 'stack_sellability_')) {
                 app(InventoryAccessService::class)->authorizeInventory($actor);
             }
@@ -375,8 +477,27 @@ final class ProductInventorySyncService
         $mutationStarted = false;
         try {
             $inventoryItem = (string) data_get($remote, 'inventoryItem.id');
+            if ($stackReconciliation) {
+                $this->assertRemoteInventoryReadComplete($variant, $remote);
+                if (($remote['id'] ?? null) !== $variant->shopify_id) {
+                    throw new \RuntimeException('Shopify did not confirm the inventory write target.');
+                }
+                if ($tracked && strtoupper((string) ($remote['inventoryPolicy'] ?? '')) !== 'DENY') {
+                    $authorize();
+                    app(InventoryWriteIntents::class)->recordStackMutation($intent, 'productVariantsBulkUpdate', [
+                        'product_id' => $product->shopify_id, 'variant_id' => $remote['id'], 'policy' => 'DENY',
+                    ]);
+                    $mutationStarted = true;
+                    $this->updateShopifyInventoryPolicy($product->shopify_id, (string) $remote['id'], 'deny');
+                }
+            }
             if (data_get($remote, 'inventoryItem.tracked') !== $tracked) {
                 $authorize();
+                if ($stackReconciliation) {
+                    app(InventoryWriteIntents::class)->recordStackMutation($intent, 'inventoryItemUpdate', [
+                        'inventory_item_id' => $inventoryItem, 'tracked' => $tracked,
+                    ]);
+                }
                 $mutationStarted = true;
                 $this->updateShopifyInventoryTracking($inventoryItem, $tracked);
                 if ($tracked) {
@@ -384,40 +505,99 @@ final class ProductInventorySyncService
                     $expected = $this->locationOnHand($remote, $location);
                 }
             }
-            $authorize();
-            if (in_array($variant->inventory_policy,['deny','continue'],true)) $mutationStarted = true;
-            $this->updateShopifyInventoryPolicy($product->shopify_id, (string) ($remote['id'] ?? ''), $variant->inventory_policy);
-            if ($tracked) {
+            if (! $stackReconciliation) {
+                $authorize();
+                if (in_array($variant->inventory_policy, ['deny', 'continue'], true)) {
+                    $mutationStarted = true;
+                }
+                $this->updateShopifyInventoryPolicy($product->shopify_id, (string) ($remote['id'] ?? ''), $variant->inventory_policy);
+            }
+            if ($tracked && $stackReconciliation) {
+                $this->assertRemoteInventoryReadComplete($variant, $remote);
+                foreach ($this->availableByLocation($remote) as $locationId => $available) {
+                    if ($available === 0) {
+                        continue;
+                    }
+                    $authorize();
+                    app(InventoryWriteIntents::class)->recordStackMutation($intent, 'inventorySetQuantities', [
+                        'inventory_item_id' => $inventoryItem, 'location_id' => $locationId, 'available' => 0, 'compare' => $available,
+                    ]);
+                    $mutationStarted = true;
+                    $this->setShopifyInventoryQuantity($inventoryItem, 0, (string) $remote['id'], $variant, $actor,
+                        $batch, $available, hash('sha256', $intent->intent_key.'|'.$locationId), $locationId, 'available');
+                }
+            } elseif ($tracked) {
                 $previouslyUntracked = $item && $item->original_inventory_tracked === false;
                 if ($expected === null && ! $previouslyUntracked) {
                     throw new \RuntimeException('Shopify on-hand comparison quantity is unavailable.');
                 }
                 $authorize();
                 $mutationStarted = true;
-                $this->updateShopifyOnHandQuantity($inventoryItem, (int) $target, (string) ($remote['id'] ?? ''), $variant, $actor, $batch, $expected, $intent->intent_key);
+                $this->setShopifyInventoryQuantity($inventoryItem, (int) $target, (string) ($remote['id'] ?? ''), $variant, $actor, $batch, $expected, $intent->intent_key);
             }
             $confirmed = $this->matchRemoteVariant($variant, collect(data_get($this->shopifyProductInventoryDetails($product), 'variants.nodes', [])));
-            if ($confirmed === null || data_get($confirmed, 'inventoryItem.tracked') !== $tracked
-                || ($tracked && $this->locationOnHand($confirmed, $location) !== (int) $target)) {
+            if ($confirmed === null || ! $this->inventoryWriteMatches($confirmed, $tracked, $location, $target, $stackReconciliation)) {
                 throw new \RuntimeException('Shopify has not confirmed the intended inventory state. Reconciliation is required.');
             }
             $intent->update(['status' => 'confirmed']);
         } catch (\Throwable $e) {
             // Explicit Shopify rejection is a known non-application. Transport/malformed
             // responses and divergent readback remain started and must never be replayed.
-            $intent->update(['status' => ! $mutationStarted || $e instanceof \App\Exceptions\InventoryMutationRejectedException ? 'rejected' : 'started', 'error' => $e->getMessage()]);
+            $intent->update(['status' => ! $mutationStarted || $e instanceof InventoryMutationRejectedException ? 'rejected' : 'started', 'error' => $e->getMessage()]);
             throw $e;
         }
+    }
+
+    private function inventoryWriteMatches(array $remote, bool $tracked, ?string $location, ?int $target, bool $stackReconciliation): bool
+    {
+        if (data_get($remote, 'inventoryItem.tracked') !== $tracked || ! $tracked) {
+            return data_get($remote, 'inventoryItem.tracked') === $tracked;
+        }
+
+        if (! $stackReconciliation) {
+            return $this->locationOnHand($remote, $location) === $target;
+        }
+
+        return strtoupper((string) ($remote['inventoryPolicy'] ?? '')) === 'DENY'
+            && ($this->inventoryQuantities($remote)['available']
+                ?? $this->normalizeRemoteInventoryQuantity($remote['inventoryQuantity'] ?? null)) === 0
+            && ! collect($this->availableByLocation($remote))->contains(fn (int $quantity): bool => $quantity !== 0);
+    }
+
+    /** @return array<string, int> */
+    private function availableByLocation(array $remote): array
+    {
+        if (data_get($remote, 'inventoryItem.inventoryLevels.pageInfo.hasNextPage') === true) {
+            throw new \RuntimeException('Incomplete Shopify inventory read: location pagination is incomplete.');
+        }
+
+        $availability = [];
+        foreach (data_get($remote, 'inventoryItem.inventoryLevels.nodes', []) as $level) {
+            $location = data_get($level, 'location.id');
+            $quantity = collect($level['quantities'] ?? [])->firstWhere('name', 'available');
+            $available = $this->normalizeRemoteInventoryQuantity($quantity['quantity'] ?? null);
+            if (blank($location) || $available === null) {
+                throw new \RuntimeException('Incomplete Shopify inventory read: location availability is missing.');
+            }
+            $availability[$location] = $available;
+        }
+
+        return $availability;
     }
 
     private function locationOnHand(array $remote, ?string $location): ?int
     {
         foreach ((array) data_get($remote, 'inventoryItem.inventoryLevels.nodes', []) as $level) {
-            if (data_get($level, 'location.id') !== $location) continue;
+            if (data_get($level, 'location.id') !== $location) {
+                continue;
+            }
             foreach ($level['quantities'] ?? [] as $quantity) {
-                if (($quantity['name'] ?? '') === 'on_hand') return $this->normalizeRemoteInventoryQuantity($quantity['quantity'] ?? null);
+                if (($quantity['name'] ?? '') === 'on_hand') {
+                    return $this->normalizeRemoteInventoryQuantity($quantity['quantity'] ?? null);
+                }
             }
         }
+
         return null;
     }
 
@@ -452,7 +632,7 @@ final class ProductInventorySyncService
             ->where('variant_id', $variant->id)
             ->whereHas('request', fn ($query) => $query
                 ->where('sync_batch_id', $syncBatchId)
-                ->where('status', \App\Models\InventoryAdjustmentRequest::STATUS_APPROVED))
+                ->where('status', InventoryAdjustmentRequest::STATUS_APPROVED))
             ->exists();
     }
 
@@ -460,15 +640,15 @@ final class ProductInventorySyncService
     {
         $items = InventoryAdjustmentRequestItem::query()
             ->where('variant_id', $variant->id)
-            ->whereHas('request', fn ($query) => $query->where('status', \App\Models\InventoryAdjustmentRequest::STATUS_APPROVED))
+            ->whereHas('request', fn ($query) => $query->where('status', InventoryAdjustmentRequest::STATUS_APPROVED))
             ->get();
 
         foreach ($items as $item) {
-            $confirmed = \App\Models\InventoryWriteIntent::query()
+            $confirmed = InventoryWriteIntent::query()
                 ->where('variant_id', $variant->id)
                 ->where('status', 'confirmed')
                 ->get()
-                ->contains(function (\App\Models\InventoryWriteIntent $intent) use ($item): bool {
+                ->contains(function (InventoryWriteIntent $intent) use ($item): bool {
                     $payload = is_array($intent->payload) ? $intent->payload : [];
                     if ((bool) ($payload['tracked'] ?? false) !== (bool) $item->requested_inventory_tracked) {
                         return false;
@@ -488,7 +668,7 @@ final class ProductInventorySyncService
     }
 
     /**
-     * @param Collection<int, Variant> $variants
+     * @param  Collection<int, Variant>  $variants
      */
     private function assertInventoryRefreshComplete(array $details, Collection $variants): void
     {
@@ -522,7 +702,7 @@ final class ProductInventorySyncService
         if (data_get($item, 'inventoryLevels.pageInfo.hasNextPage') === true) {
             throw new \RuntimeException('Incomplete Shopify inventory read: inventory level pagination is incomplete.');
         }
-        if (! array_key_exists('tracked', $item) || $item['tracked'] === null) {
+        if (! is_bool($item['tracked'] ?? null)) {
             throw new \RuntimeException("Incomplete Shopify inventory read: tracking status for {$variant->sku} is missing.");
         }
         if ($item['tracked'] === true) {
@@ -535,7 +715,7 @@ final class ProductInventorySyncService
     }
 
     /**
-     * @param Collection<int, mixed> $variants
+     * @param  Collection<int, mixed>  $variants
      */
     private function preserveInventoryAfterIncompleteRead(Collection $variants, \Throwable $exception): void
     {
@@ -558,13 +738,23 @@ final class ProductInventorySyncService
     }
 
     /**
-     * @param Collection<int, Variant> $variants
+     * @param  Collection<int, Variant>  $variants
      */
-    private function refreshProductVariants(Product $product, Collection $variants, ?int $userId): void
+    private function refreshProductVariants(Product $product, Collection $variants, ?int $userId, bool $requireStatus = false): void
     {
         $details = $this->shopifyProductInventoryDetails($product);
         $this->assertInventoryRefreshComplete($details, $variants);
         $remoteStatus = strtolower(trim((string) ($details['status'] ?? '')));
+        if ($requireStatus && $remoteStatus === '') {
+            throw new \RuntimeException('Incomplete Shopify inventory read: product status is missing.');
+        }
+        if ($requireStatus) {
+            foreach (data_get($details, 'variants.nodes', []) as $remoteVariant) {
+                if (data_get($remoteVariant, 'inventoryItem.tracked') === true) {
+                    $this->availableByLocation($remoteVariant);
+                }
+            }
+        }
         $remoteCreatedAt = trim((string) ($details['createdAt'] ?? ''));
 
         InventoryOperationContext::run(function () use ($product, $variants, $details, $remoteStatus, $remoteCreatedAt, $userId): void {
@@ -575,9 +765,9 @@ final class ProductInventorySyncService
             }
             if ($remoteCreatedAt !== '') {
                 $localUtc = $product->shopify_created_at
-                    ? \Carbon\CarbonImmutable::instance($product->shopify_created_at)->utc()->format('Y-m-d\TH:i:s\Z')
+                    ? CarbonImmutable::instance($product->shopify_created_at)->utc()->format('Y-m-d\TH:i:s\Z')
                     : null;
-                $remoteUtc = \Carbon\CarbonImmutable::parse($remoteCreatedAt)->utc()->format('Y-m-d\TH:i:s\Z');
+                $remoteUtc = CarbonImmutable::parse($remoteCreatedAt)->utc()->format('Y-m-d\TH:i:s\Z');
                 if ($localUtc !== $remoteUtc) {
                     $product->shopify_created_at = $remoteCreatedAt;
                     $productChanged = true;
@@ -592,7 +782,7 @@ final class ProductInventorySyncService
                 ->values();
 
             foreach ($variants as $variant) {
-                if (!$variant instanceof Variant) {
+                if (! $variant instanceof Variant) {
                     continue;
                 }
 
@@ -620,7 +810,8 @@ final class ProductInventorySyncService
                     'current_available_quantity' => $available,
                     'current_on_hand_quantity' => $tracked === false ? null : ($quantities['on_hand'] ?? null),
                     'current_committed_quantity' => $tracked === false ? null : ($quantities['committed'] ?? null),
-                    'inventory_location_count' => $tracked === false ? 0 : $this->inventoryLocationCount($remoteVariant),
+                    'inventory_location_count' => is_array(data_get($remoteVariant, 'inventoryItem.inventoryLevels.nodes'))
+                        ? $this->inventoryLocationCount($remoteVariant) : null,
                     'inventory_local_dirty' => false,
                     'inventory_sync_error' => null,
                     'inventory_last_synced_at' => now(),
@@ -667,7 +858,7 @@ final class ProductInventorySyncService
     }
 
     /**
-     * @param Collection<int, array> $remoteVariants
+     * @param  Collection<int, array>  $remoteVariants
      */
     private function matchRemoteVariant(Variant $variant, Collection $remoteVariants): ?array
     {
@@ -723,8 +914,8 @@ final class ProductInventorySyncService
         ]);
 
         $errors = data_get($data, 'inventoryItemUpdate.userErrors', []);
-        if (is_array($errors) && !empty($errors)) {
-            throw new \App\Exceptions\InventoryMutationRejectedException($this->formatUserErrors($errors, 'inventoryItemUpdate'));
+        if (is_array($errors) && ! empty($errors)) {
+            throw new InventoryMutationRejectedException($this->formatUserErrors($errors, 'inventoryItemUpdate'));
         }
         if (data_get($data, 'inventoryItemUpdate.inventoryItem.id') !== $inventoryItemId
             || data_get($data, 'inventoryItemUpdate.inventoryItem.tracked') !== $tracked) {
@@ -755,9 +946,9 @@ final class ProductInventorySyncService
         }
     }
 
-    private function updateShopifyOnHandQuantity(string $inventoryItemId, int $quantity, string $variantId, ?Variant $variant = null, ?int $userId = null, ?string $syncBatchId = null, ?int $expected = null, ?string $idempotencyKey = null): void
+    private function setShopifyInventoryQuantity(string $inventoryItemId, int $quantity, string $variantId, ?Variant $variant = null, ?int $userId = null, ?string $syncBatchId = null, ?int $expected = null, ?string $idempotencyKey = null, ?string $locationId = null, string $inventoryState = 'on_hand'): void
     {
-        $locationId = $this->firstLocationId();
+        $locationId ??= $this->firstLocationId();
         if ($locationId === null) {
             throw new \RuntimeException('No Shopify location found for inventory update.');
         }
@@ -767,7 +958,7 @@ final class ProductInventorySyncService
             'inventory_item_id' => $inventoryItemId,
             'variant_id' => $variantId,
             'mutation' => 'inventorySetQuantities',
-            'fields' => ['on_hand'],
+            'fields' => [$inventoryState],
         ]);
 
         $reason = null;
@@ -778,18 +969,18 @@ final class ProductInventorySyncService
                 ->value('reason');
         }
         $context = new InventoryAuditContext(
-            correlationKey: $syncBatchId !== null && $variant instanceof Variant
+            correlationKey: $inventoryState === 'available' ? 'stack-availability:'.$idempotencyKey : ($syncBatchId !== null && $variant instanceof Variant
                 ? 'inventory-set:'.$syncBatchId.':'.$variant->id
-                : 'inventory-set:'.($variant?->id ?? $variantId).':'.Str::uuid(),
+                : 'inventory-set:'.($variant?->id ?? $variantId).':'.Str::uuid()),
             workflow: 'inventory_correction',
             action: 'inventory_correction',
             actorType: $userId ? 'user' : 'system',
             execution: 'queue',
             userId: $userId,
             processName: 'Inventory sync job',
-            explanation: is_string($reason) && $reason !== '' ? $reason : 'Absolute on-hand quantity sent to Shopify.',
+            explanation: is_string($reason) && $reason !== '' ? $reason : "Absolute {$inventoryState} quantity sent to Shopify.",
             shopifyReason: 'correction',
-            inventoryState: 'on_hand',
+            inventoryState: $inventoryState,
             quantityAfter: $quantity,
             productId: $variant?->product_id ? (int) $variant->product_id : null,
             variantId: $variant?->id ? (int) $variant->id : null,
@@ -802,9 +993,9 @@ final class ProductInventorySyncService
         try {
             $data = $this->client->graphql($this->inventorySetMutation(), [
                 'input' => [
-                    'name' => 'on_hand',
+                    'name' => $inventoryState,
                     'reason' => 'correction',
-                    'referenceDocumentUri' => 'logistics://shopify-editor/inventory/' . rawurlencode($variantId),
+                    'referenceDocumentUri' => 'logistics://shopify-editor/inventory/'.rawurlencode($variantId),
                     'quantities' => [[
                         'inventoryItemId' => $inventoryItemId,
                         'locationId' => $locationId,
@@ -821,17 +1012,17 @@ final class ProductInventorySyncService
         }
 
         $errors = data_get($data, 'inventorySetQuantities.userErrors', []);
-        if (is_array($errors) && !empty($errors)) {
+        if (is_array($errors) && ! empty($errors)) {
             $message = $this->formatUserErrors($errors, 'inventorySetQuantities');
             app(InventoryAuditRecorder::class)->failed($context, $message);
 
-            throw new \App\Exceptions\InventoryMutationRejectedException($message);
+            throw new InventoryMutationRejectedException($message);
         }
 
         if (! is_array(data_get($data, 'inventorySetQuantities.inventoryAdjustmentGroup'))
             || ! data_get($data, 'inventorySetQuantities.inventoryAdjustmentGroup.createdAt')) {
             $message = 'Shopify did not confirm the inventory adjustment; automatic replay is blocked.';
-            app(InventoryAuditRecorder::class)->failed($context,$message);
+            app(InventoryAuditRecorder::class)->failed($context, $message);
             throw new \RuntimeException($message);
         }
 
@@ -839,7 +1030,7 @@ final class ProductInventorySyncService
     }
 
     /**
-     * @param array<int, string> $warnings
+     * @param  array<int, string>  $warnings
      */
     private function refreshComplementaryParents(Product $product, ?int $userId, array &$warnings): void
     {
@@ -865,7 +1056,7 @@ final class ProductInventorySyncService
 
     private function markInventorySynced(Variant $variant, ?string $syncBatchId): void
     {
-        \Illuminate\Support\Facades\DB::transaction(function () use ($variant, $syncBatchId): void {
+        DB::transaction(function () use ($variant, $syncBatchId): void {
             $locked = Variant::lockForUpdate()->findOrFail($variant->id);
             if ((int) $locked->inventory_write_version !== (int) $variant->inventory_write_version) {
                 throw new \RuntimeException('A newer inventory intent was retained after the previous Shopify operation.');
@@ -891,65 +1082,75 @@ final class ProductInventorySyncService
     }
 
     /**
-     * @param array<string, mixed> $updates
+     * @param  array<string, mixed>  $updates
      */
     private function applyRemoteVariantRefresh(Variant $variant, array $updates, ?int $userId = null, ?Product $product = null): void
     {
-        \Illuminate\Support\Facades\DB::transaction(function () use ($variant, $updates, $userId, $product): void {
-        $latest = Variant::lockForUpdate()->findOrFail($variant->id);
-        if ((int) $latest->inventory_write_version !== (int) $variant->inventory_write_version
-            || ($latest->inventory_local_dirty && $latest->inventory_sync_batch_id === 'stack_sellability_pending')) {
-            unset($updates['inventory_tracked'],$updates['inventory_qty'],$updates['current_on_hand_quantity'],$updates['inventory_policy']);
-            $updates['inventory_local_dirty'] = $latest->inventory_local_dirty;
-            $updates['inventory_sync_error'] = $latest->inventory_sync_error;
-        }
-        $variant->setRawAttributes($latest->getAttributes(),true);
-        if (\App\Models\InventoryWriteIntent::where('variant_id',$variant->id)->where('status','started')->exists()) {
-            $updates['inventory_local_dirty'] = true;
-            $updates['inventory_sync_error'] = 'An inventory mutation has an uncertain outcome. Operator reconciliation is required.';
-            unset($updates['inventory_tracked'],$updates['inventory_qty'],$updates['current_on_hand_quantity']);
-        }
-        if ($this->approvedCorrectionAwaitingConfirmation($variant)) {
-            $updates['inventory_local_dirty'] = true;
-        }
-        $changes = [];
-        foreach ($updates as $field => $value) {
-            $original = $variant->getAttribute($field);
-            if ($original !== $value) {
-                $changes[$field] = [
-                    'old' => $original,
-                    'new' => $value,
-                ];
+        DB::transaction(function () use ($variant, $updates, $userId, $product): void {
+            $latest = Variant::lockForUpdate()->findOrFail($variant->id);
+            if ((int) $latest->inventory_write_version !== (int) $variant->inventory_write_version
+                || ($latest->inventory_local_dirty && in_array($latest->inventory_sync_batch_id, [
+                    'stack_sellability_pending', 'stack_sellability_live_pending',
+                ], true))) {
+                unset($updates['inventory_tracked'],$updates['inventory_qty'],$updates['current_on_hand_quantity'],$updates['inventory_policy']);
+                $updates['inventory_local_dirty'] = $latest->inventory_local_dirty;
+                $updates['inventory_sync_error'] = $latest->inventory_sync_error;
             }
-        }
+            $variant->setRawAttributes($latest->getAttributes(), true);
+            if (InventoryWriteIntent::where('variant_id', $variant->id)->where('status', 'started')->exists()) {
+                $updates['inventory_local_dirty'] = true;
+                $updates['inventory_sync_error'] = 'An inventory mutation has an uncertain outcome. Operator reconciliation is required.';
+                unset($updates['inventory_tracked'],$updates['inventory_qty'],$updates['current_on_hand_quantity']);
+                if ($latest->inventory_sync_batch_id === 'stack_sellability_live_pending') {
+                    $updates['inventory_sync_error'] = $latest->inventory_sync_error ?: 'Awaiting safe automatic stack inventory recovery.';
+                    unset($updates['current_inventory_quantity'], $updates['current_available_quantity'],
+                        $updates['current_committed_quantity'], $updates['inventory_location_count'], $updates['inventory_policy']);
+                }
+            }
+            if ($this->approvedCorrectionAwaitingConfirmation($variant)) {
+                $updates['inventory_local_dirty'] = true;
+            }
+            $changes = [];
+            foreach ($updates as $field => $value) {
+                if ($field === 'inventory_last_synced_at') {
+                    continue;
+                }
+                $original = $variant->getAttribute($field);
+                if ($original !== $value) {
+                    $changes[$field] = [
+                        'old' => $original,
+                        'new' => $value,
+                    ];
+                }
+            }
 
-        Variant::withoutEvents(function () use ($variant, $updates): void {
-            $variant->forceFill($updates)->save();
-        });
+            Variant::withoutEvents(function () use ($variant, $updates): void {
+                $variant->forceFill($updates)->save();
+            });
 
-        if ($changes === []) {
-            return;
-        }
+            if ($changes === []) {
+                return;
+            }
 
-        $product ??= Product::find($variant->product_id);
-        foreach ($changes as $field => $change) {
-            ChangeLog::create([
-                'import_id' => $product?->import_id,
-                'product_id' => $product?->id,
-                'changed_by' => $userId,
-                'model_type' => Variant::class,
-                'model_id' => $variant->id,
-                'field' => $field,
-                'old_value' => $this->stringifyValue($change['old']),
-                'new_value' => $this->stringifyValue($change['new']),
-            ]);
-        }
+            $product ??= Product::find($variant->product_id);
+            foreach ($changes as $field => $change) {
+                ChangeLog::create([
+                    'import_id' => $product?->import_id,
+                    'product_id' => $product?->id,
+                    'changed_by' => $userId,
+                    'model_type' => Variant::class,
+                    'model_id' => $variant->id,
+                    'field' => $field,
+                    'old_value' => $this->stringifyValue($change['old']),
+                    'new_value' => $this->stringifyValue($change['new']),
+                ]);
+            }
         });
     }
 
     private function normalizeRemoteInventoryQuantity(mixed $value): ?int
     {
-        if ($value === null || !is_numeric((string) $value)) {
+        if ($value === null || ! is_numeric((string) $value)) {
             return null;
         }
 
@@ -981,7 +1182,7 @@ final class ProductInventorySyncService
 
     private function normalizeRemoteMoney(mixed $value): ?string
     {
-        if ($value === null || !is_numeric((string) $value)) {
+        if ($value === null || ! is_numeric((string) $value)) {
             return null;
         }
 
@@ -1023,7 +1224,7 @@ final class ProductInventorySyncService
     }
 
     /**
-     * @param array<int, array{field?:array|string|null,message?:string|null}> $errors
+     * @param  array<int, array{field?:array|string|null,message?:string|null}>  $errors
      */
     private function formatUserErrors(array $errors, string $fallbackField = 'input'): string
     {
@@ -1037,7 +1238,7 @@ final class ProductInventorySyncService
                     $fieldPath = $field;
                 }
 
-                return $fieldPath . ': ' . ($error['message'] ?? 'Unknown error');
+                return $fieldPath.': '.($error['message'] ?? 'Unknown error');
             })
             ->filter()
             ->implode('; ');

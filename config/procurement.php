@@ -27,4 +27,11 @@ return [
         env('PROCUREMENT_NEXT_ETA_SYNC_ENABLED', false),
         FILTER_VALIDATE_BOOLEAN
     ),
+    'eta_attention_days' => (int) env('PROCUREMENT_ETA_ATTENTION_DAYS', 7),
+    'eta_report_enabled' => filter_var(
+        env('PROCUREMENT_ETA_REPORT_ENABLED', false),
+        FILTER_VALIDATE_BOOLEAN
+    ),
+    'eta_report_day' => env('PROCUREMENT_ETA_REPORT_DAY', 'monday'),
+    'eta_report_time' => env('PROCUREMENT_ETA_REPORT_TIME', '08:00'),
 ];

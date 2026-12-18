@@ -2,10 +2,9 @@
 
 namespace App\Filament\Resources;
 
-use App\Filament\Resources\UserResource\Pages;
-use App\Filament\Resources\UserResource\RelationManagers;
 use App\Enums\PermissionEnum;
 use App\Enums\RolesEnum;
+use App\Filament\Resources\UserResource\Pages;
 use App\Models\User;
 use Filament\Forms;
 use Filament\Forms\Form;
@@ -13,10 +12,9 @@ use Filament\Notifications\Notification;
 use Filament\Resources\Resource;
 use Filament\Tables;
 use Filament\Tables\Table;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Password;
-use Illuminate\Database\Eloquent\Builder;
-use Illuminate\Database\Eloquent\SoftDeletingScope;
 use Spatie\Permission\Models\Permission;
 
 class UserResource extends Resource
@@ -24,7 +22,9 @@ class UserResource extends Resource
     protected static ?string $model = User::class;
 
     protected static ?string $navigationGroup = 'User Management';
+
     protected static ?string $navigationIcon = 'heroicon-o-users';
+
     protected static ?int $navigationSort = 100;
 
     public static function form(Form $form): Form
@@ -51,7 +51,7 @@ class UserResource extends Resource
                         'roles',
                         'name',
                         fn ($query) => $query->when(
-                            !Auth::user()?->hasRole(RolesEnum::SuperAdmin->value),
+                            ! Auth::user()?->hasRole(RolesEnum::SuperAdmin->value),
                             fn ($q) => $q->where('name', '!=', RolesEnum::SuperAdmin->value)
                         )
                     )
@@ -72,6 +72,7 @@ class UserResource extends Resource
                             PermissionEnum::ManagerReportAccess->value,
                             PermissionEnum::ShopifyImageImportAccess->value,
                             PermissionEnum::CollectionMappingAccess->value,
+                            PermissionEnum::ProcurementEtaManage->value,
                         ])
                         ->get(['id', 'name'])
                         ->mapWithKeys(fn (Permission $permission): array => [
@@ -81,6 +82,7 @@ class UserResource extends Resource
                                 PermissionEnum::ManagerReportAccess->value => 'Is Manager',
                                 PermissionEnum::ShopifyImageImportAccess->value => 'Shopify Image Imports',
                                 PermissionEnum::CollectionMappingAccess->value => 'Collection Mapping Report',
+                                PermissionEnum::ProcurementEtaManage->value => 'Procurement ETA Management',
                                 default => $permission->name,
                             },
                         ])
@@ -92,6 +94,7 @@ class UserResource extends Resource
                             PermissionEnum::ManagerReportAccess->value,
                             PermissionEnum::ShopifyImageImportAccess->value,
                             PermissionEnum::CollectionMappingAccess->value,
+                            PermissionEnum::ProcurementEtaManage->value,
                         ])
                         ->get(['id', 'name'])
                         ->mapWithKeys(fn (Permission $permission): array => [
@@ -101,6 +104,7 @@ class UserResource extends Resource
                                 PermissionEnum::ManagerReportAccess->value => 'Allows access to the manager movement report, on-demand generation and exports.',
                                 PermissionEnum::ShopifyImageImportAccess->value => 'Allows uploading Shopify product images and viewing successful or failed import results.',
                                 PermissionEnum::CollectionMappingAccess->value => 'Allows access to the collection mapping report, full Shopify refresh, downloads, and Google Sheets exports.',
+                                PermissionEnum::ProcurementEtaManage->value => 'Allows access to the ETA Management page, updating expected arrival dates, cancelling outstanding quantities and closing purchase orders. Super admins always have this access.',
                                 default => '',
                             },
                         ])
@@ -163,7 +167,7 @@ class UserResource extends Resource
                     ->requiresConfirmation()
                     ->visible(fn (User $record): bool => static::canEdit($record))
                     ->action(function (User $record): void {
-                        $record->forceFill(['is_active' => !$record->is_active])->save();
+                        $record->forceFill(['is_active' => ! $record->is_active])->save();
                     }),
                 Tables\Actions\Action::make('forcePasswordReset')
                     ->label('Force Password Reset')
@@ -178,6 +182,7 @@ class UserResource extends Resource
                                 ->title('Reset email sent')
                                 ->success()
                                 ->send();
+
                             return;
                         }
 
@@ -224,7 +229,7 @@ class UserResource extends Resource
     public static function canEdit($record): bool
     {
         $user = Auth::user();
-        if (!$user || !$user->can(PermissionEnum::UserManage->value)) {
+        if (! $user || ! $user->can(PermissionEnum::UserManage->value)) {
             return false;
         }
 
@@ -232,7 +237,7 @@ class UserResource extends Resource
             return false;
         }
 
-        if ($record->hasRole(RolesEnum::SuperAdmin->value) && !$user->hasRole(RolesEnum::SuperAdmin->value)) {
+        if ($record->hasRole(RolesEnum::SuperAdmin->value) && ! $user->hasRole(RolesEnum::SuperAdmin->value)) {
             return false;
         }
 

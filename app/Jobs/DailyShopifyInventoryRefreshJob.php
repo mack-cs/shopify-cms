@@ -5,6 +5,7 @@ namespace App\Jobs;
 use App\Models\Product;
 use App\Services\AdminNotification;
 use App\Services\AsyncJobStateService;
+use App\Services\InventoryLevelReconciliation;
 use App\Services\ProductInventorySyncService;
 use App\Services\StackBundleSellabilityService;
 use App\Services\StackSellabilityShopifyPushService;
@@ -24,6 +25,7 @@ class DailyShopifyInventoryRefreshJob implements ShouldQueue
 
     public function __construct(
         public ?int $userId = null,
+        public bool $reconcileStacks = true,
     ) {
         $this->onConnection('inventory-reconciliation')->onQueue('inventory-reconciliation');
     }
@@ -33,8 +35,7 @@ class DailyShopifyInventoryRefreshJob implements ShouldQueue
         StackBundleSellabilityService $stackSellabilityService,
         StackSellabilityShopifyPushService $pushService,
         StackSellabilitySlackNotifier $slackNotifier,
-    ): void
-    {
+    ): void {
         try {
             $summary = [
                 'products_checked' => 0,
@@ -62,14 +63,14 @@ class DailyShopifyInventoryRefreshJob implements ShouldQueue
                 ->orderBy('id')
                 ->chunkById(100, function ($products) use ($service, &$summary): void {
                     foreach ($products as $product) {
-                        if (!$product instanceof Product) {
+                        if (! $product instanceof Product) {
                             continue;
                         }
 
                         $summary['products_checked']++;
 
                         $variants = $product->variants;
-                        if (!$variants || $variants->isEmpty()) {
+                        if (! $variants || $variants->isEmpty()) {
                             continue;
                         }
 
@@ -77,7 +78,7 @@ class DailyShopifyInventoryRefreshJob implements ShouldQueue
                         if ((int) ($result['failed'] ?? 0) > 0) {
                             foreach ($variants as $variant) {
                                 if ($variant->shopify_inventory_item_id) {
-                                    app(\App\Services\InventoryLevelReconciliation::class)->record($variant->shopify_inventory_item_id);
+                                    app(InventoryLevelReconciliation::class)->record($variant->shopify_inventory_item_id);
                                 }
                             }
                         }
@@ -95,47 +96,53 @@ class DailyShopifyInventoryRefreshJob implements ShouldQueue
                     }
                 });
 
-            $stackSummary = $stackSellabilityService->enforce($this->userId, false, [
-                'refresh_components' => $summary['failed'] > 0,
-            ]);
-            $summary['stacks_forced_unsellable'] = (int) ($stackSummary['forced_unsellable'] ?? 0);
-            $summary['stacks_restored_sellable'] = (int) ($stackSummary['restored_sellable'] ?? 0);
-            $stackSummary['source'] = 'Daily inventory refresh';
-            $stackSummary = $pushService->queuePushForChangedStacks($stackSummary, $this->userId);
-            $summary['stack_push_queued_variants'] = (int) ($stackSummary['shopify_push_queued_variants'] ?? 0);
-            $slackNotifier->notifyIfChanged($stackSummary);
+            if ($this->reconcileStacks ?? true) {
+                $stackSummary = $stackSellabilityService->enforce($this->userId, false, [
+                    'refresh_components' => true,
+                    'verify_shopify_stack' => true,
+                    'source' => 'daily-shopify-inventory-refresh',
+                ]);
+                $summary['stacks_forced_unsellable'] = (int) ($stackSummary['forced_unsellable'] ?? 0);
+                $summary['stacks_restored_sellable'] = (int) ($stackSummary['restored_sellable'] ?? 0);
+                $stackSummary['source'] = 'Daily inventory refresh';
+                $stackSummary = $pushService->queuePushForChangedStacks($stackSummary, $this->userId);
+                $stackSummary['active_stacks_without_component_configuration'] = $stackSellabilityService->activeStacksWithoutComponentConfiguration();
+                logger()->info('Daily Shopify stack inventory reconciliation', $stackSummary);
+                $summary['stack_push_queued_variants'] = (int) ($stackSummary['shopify_push_queued_variants'] ?? 0);
+                $slackNotifier->notifyIfChanged($stackSummary);
+            }
 
-            if (!$this->userId) {
+            if (! $this->userId) {
                 return;
             }
 
             $parts = [
-                'Products checked: ' . $summary['products_checked'] . '.',
-                'Variants refreshed: ' . $summary['variants_refreshed'] . '.',
+                'Products checked: '.$summary['products_checked'].'.',
+                'Variants refreshed: '.$summary['variants_refreshed'].'.',
             ];
 
             if ($summary['failed'] > 0) {
-                $parts[] = 'Failed: ' . $summary['failed'] . '.';
+                $parts[] = 'Failed: '.$summary['failed'].'.';
             }
 
             if ($summary['stacks_forced_unsellable'] > 0) {
-                $parts[] = 'Stacks forced unsellable: ' . $summary['stacks_forced_unsellable'] . '.';
+                $parts[] = 'Stacks forced unsellable: '.$summary['stacks_forced_unsellable'].'.';
             }
 
             if ($summary['stacks_restored_sellable'] > 0) {
-                $parts[] = 'Stacks restored: ' . $summary['stacks_restored_sellable'] . '.';
+                $parts[] = 'Stacks restored: '.$summary['stacks_restored_sellable'].'.';
             }
 
             if ($summary['stack_push_queued_variants'] > 0) {
-                $parts[] = 'Stack Shopify push variants queued: ' . $summary['stack_push_queued_variants'] . '.';
+                $parts[] = 'Stack Shopify push variants queued: '.$summary['stack_push_queued_variants'].'.';
             }
 
             if ($summary['warnings'] !== []) {
-                $parts[] = 'Warnings: ' . implode(' | ', array_slice($summary['warnings'], 0, 3));
+                $parts[] = 'Warnings: '.implode(' | ', array_slice($summary['warnings'], 0, 3));
             }
 
             if ($summary['failures'] !== []) {
-                $parts[] = 'Errors: ' . implode(' | ', array_slice($summary['failures'], 0, 2));
+                $parts[] = 'Errors: '.implode(' | ', array_slice($summary['failures'], 0, 2));
             }
 
             $notification = Notification::make()

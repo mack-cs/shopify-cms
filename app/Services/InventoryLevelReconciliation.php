@@ -24,4 +24,16 @@ final class InventoryLevelReconciliation
                 }
             });
     }
+
+    public function ensurePending(string $id): void
+    {
+        DB::transaction(function () use ($id) {
+            DB::table('inventory_reconciliations')->insertOrIgnore([
+                'inventory_item_id' => $id, 'version' => 0, 'processed_version' => 0,
+                'created_at' => now(), 'updated_at' => now(),
+            ]);
+            DB::table('inventory_reconciliations')->where('inventory_item_id', $id)
+                ->whereColumn('version', 'processed_version')->increment('version', 1, ['updated_at' => now()]);
+        });
+    }
 }

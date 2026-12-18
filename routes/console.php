@@ -1,5 +1,6 @@
 <?php
 
+use App\Jobs\CheckShopifyStackSellabilityJob;
 use App\Jobs\DailyShopifyInventoryRefreshJob;
 use App\Jobs\ReconcileComplementaryProductsJob;
 use App\Jobs\ReconcileProductImageBackupsJob;
@@ -933,6 +934,23 @@ Schedule::command('procurement:sync-incoming-stock-tracker')
     ->onOneServer()
     ->when(fn (): bool => (bool) config('google_sheets.incoming_stock_tracker_enabled'));
 
+$etaReportDay = match (strtolower((string) config('procurement.eta_report_day', 'monday'))) {
+    'sunday' => 0,
+    'tuesday' => 2,
+    'wednesday' => 3,
+    'thursday' => 4,
+    'friday' => 5,
+    'saturday' => 6,
+    default => 1,
+};
+Schedule::command('procurement:report-eta-attention')
+    ->weeklyOn($etaReportDay, (string) config('procurement.eta_report_time', '08:00'))
+    ->timezone((string) config('procurement.timezone', 'Africa/Johannesburg'))
+    ->name('procurement-eta-weekly-report')
+    ->withoutOverlapping(30)
+    ->onOneServer()
+    ->when(fn (): bool => (bool) config('procurement.eta_report_enabled', false));
+
 Artisan::command('stse:sync-reference', function (): int {
     app(StyleEditReferenceSync::class)->sync();
     $this->info('Style Edit reference is up to date.');
@@ -960,7 +978,19 @@ Schedule::call(function (): void {
 })
     ->name('daily-shopify-inventory-refresh')
     ->dailyAt('04:00')
-    ->withoutOverlapping();
+    ->withoutOverlapping()
+    ->onOneServer();
+
+Artisan::command('shopify:check-stack-sellability', function (): void {
+    CheckShopifyStackSellabilityJob::dispatch();
+    $this->info('Periodic Shopify stack sellability check queued if idle.');
+})->purpose('Queue a targeted Shopify inventory and sellability check for configured stacks');
+
+Schedule::job(new CheckShopifyStackSellabilityJob)
+    ->name('periodic-shopify-stack-sellability')
+    ->cron(config('stack_sellability.cron'))
+    ->timezone('Africa/Johannesburg')
+    ->onOneServer();
 
 Artisan::command(
     'shopify:run-daily-pipeline
@@ -1258,7 +1288,7 @@ Artisan::command(
         $userId = (int) ($this->option('user-id') ?? 0);
 
         app(AsyncJobStateService::class)->markQueued(AsyncJobStateService::INVENTORY_CHECK);
-        DailyShopifyInventoryRefreshJob::dispatch($userId > 0 ? $userId : null);
+        DailyShopifyInventoryRefreshJob::dispatch($userId > 0 ? $userId : null, reconcileStacks: false);
 
         $this->info('Daily Shopify inventory refresh job queued.');
         if ($userId > 0) {

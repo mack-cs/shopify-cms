@@ -48,7 +48,7 @@ final class ShopifyApiClient implements ShopifyGraphqlGateway
         return $response->json() ?? [];
     }
 
-    public function graphql(string $query, array $variables = [], ?callable $beforeRequest = null, bool $rejectSearchWarnings = false): array
+    public function graphql(string $query, array $variables = [], ?callable $beforeRequest = null, bool $rejectSearchWarnings = false, ?callable $observeCost = null, ?int $maxInlineThrottleSeconds = null): array
     {
         app(EngravedBeadMutationGuard::class)->graphql($query, $variables);
         $shop = config('services.shopify.shop');
@@ -86,6 +86,16 @@ final class ShopifyApiClient implements ShopifyGraphqlGateway
 
             $rawPayload = $response->json() ?? [];
             $mutation = preg_match('/^\s*mutation\b/', $query) === 1;
+            if ($mutation && preg_match('/^\s*mutation\s+(?:InventoryItemTrackingUpdate|InventorySetQuantities|VariantInventoryPolicyUpdate)\b/', $query)
+                && preg_match('/\b(inventoryItemUpdate|inventorySetQuantities|productVariantsBulkUpdate)\s*\(/', $query, $operation)) {
+                logger()->info('Shopify inventory mutation response', [
+                    'operation' => $operation[1],
+                    'request_id' => $response->header('X-Request-ID'),
+                    'status' => $response->status(),
+                    'graphql_errors' => data_get($rawPayload, 'errors.*.message', []),
+                    'mutation_errors' => data_get($rawPayload, 'data.'.$operation[1].'.userErrors.*.message', []),
+                ]);
+            }
             // An HTTP 429 does not prove the mutation was rejected before execution.
             if ($mutation && $response->status() === 429) {
                 throw new ShopifyUncertainMutationException;
@@ -110,6 +120,9 @@ final class ShopifyApiClient implements ShopifyGraphqlGateway
                         ? (float) $retryAfter
                         : max(0, (strtotime($retryAfter) ?: time()) - time());
                     $delay = max($delay, (int) ceil($retrySeconds * 1000));
+                }
+                if ($maxInlineThrottleSeconds !== null && $delay > $maxInlineThrottleSeconds * 1000) {
+                    throw new ShopifyRateLimitException((int) ceil($delay / 1000));
                 }
                 if ($attempt < 4) {
                     logger()->warning('Shopify GraphQL request throttled; retrying', [
@@ -143,6 +156,10 @@ final class ShopifyApiClient implements ShopifyGraphqlGateway
                         throw new \RuntimeException('Shopify rejected a search filter: '.($warning['message'] ?? 'unknown warning'));
                     }
                 }
+            }
+
+            if ($observeCost !== null) {
+                $observeCost((array) data_get($payload, 'extensions.cost', []));
             }
 
             return $payload['data'] ?? [];

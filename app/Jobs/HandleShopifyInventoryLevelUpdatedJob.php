@@ -12,6 +12,8 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 
 class HandleShopifyInventoryLevelUpdatedJob implements ShouldBeUnique, ShouldQueue
 {
@@ -28,7 +30,9 @@ class HandleShopifyInventoryLevelUpdatedJob implements ShouldBeUnique, ShouldQue
         public string $inventoryItemId,
         public array $payload = [],
         public ?string $webhookId = null,
-    ) { $this->onConnection('inventory-events')->onQueue('inventory-events'); }
+    ) {
+        $this->onConnection('inventory-events')->onQueue('inventory-events');
+    }
 
     public function uniqueId(): string
     {
@@ -40,28 +44,33 @@ class HandleShopifyInventoryLevelUpdatedJob implements ShouldBeUnique, ShouldQue
         StackSellabilityShopifyPushService $pushService,
         StackSellabilitySlackNotifier $slackNotifier,
     ): void {
-        $lock = \Illuminate\Support\Facades\Cache::lock('inventory-reconcile:'.$this->inventoryItemId, 360);
-        if (! $lock->get()) return; // Durable version remains pending for the scheduler.
+        $lock = Cache::lock('inventory-reconcile:'.$this->inventoryItemId, 360);
+        if (! $lock->get()) {
+            return;
+        } // Durable version remains pending for the scheduler.
         try {
-        $row = \Illuminate\Support\Facades\DB::table('inventory_reconciliations')->where('inventory_item_id',$this->inventoryItemId)->first();
-        $version = $row?->version;
-        app(EngravedBeadRecalculation::class)->inventoryItem($this->inventoryItemId);
-        $summary = $sellabilityService->enforceForInventoryItem($this->inventoryItemId, null, [
-            'refresh_components' => true,
-        ]);
+            $row = DB::table('inventory_reconciliations')->where('inventory_item_id', $this->inventoryItemId)->first();
+            $version = $row?->version;
+            app(EngravedBeadRecalculation::class)->inventoryItem($this->inventoryItemId);
+            $summary = $sellabilityService->enforceForInventoryItem($this->inventoryItemId, null, [
+                'refresh_components' => true,
+            ]);
 
-        $summary['source'] = 'Shopify inventory webhook';
-        $summary['webhook_id'] = $this->webhookId;
-        $summary['inventory_item_id'] = $this->inventoryItemId;
-        $summary = $pushService->queuePushForChangedStacks($summary);
+            $summary['source'] = 'Shopify inventory webhook';
+            $summary['webhook_id'] = $this->webhookId;
+            $summary['inventory_item_id'] = $this->inventoryItemId;
+            $summary = $pushService->queuePushForChangedStacks($summary);
 
-        $slackNotifier->notifyIfChanged($summary);
-        if ($version !== null && (int) ($summary['shopify_component_refresh_failures'] ?? 0) === 0
-            && (int) ($summary['shopify_stack_verification_failures'] ?? 0) === 0
-            && (int) ($summary['skipped_locked_stacks'] ?? 0) === 0) {
-            \Illuminate\Support\Facades\DB::table('inventory_reconciliations')->where('id',$row->id)
-                ->where('processed_version','<',$version)->update(['processed_version'=>$version,'updated_at'=>now()]);
+            $slackNotifier->notifyIfChanged($summary);
+            if ($version !== null && (int) ($summary['shopify_component_refresh_failures'] ?? 0) === 0
+                && (int) ($summary['shopify_refresh_failed_stacks'] ?? 0) === 0
+                && (int) ($summary['shopify_stack_verification_failures'] ?? 0) === 0
+                && (int) ($summary['skipped_locked_stacks'] ?? 0) === 0) {
+                DB::table('inventory_reconciliations')->where('id', $row->id)
+                    ->where('processed_version', '<', $version)->update(['processed_version' => $version, 'updated_at' => now()]);
+            }
+        } finally {
+            $lock->release();
         }
-        } finally { $lock->release(); }
     }
 }
