@@ -297,7 +297,7 @@ it('blocks an understocked stack after verified legacy writes age out', function
         'intent_key' => $intents->key($variant, $block, 'stack_sellability_'.now()->subSeconds(20)->format('YmdHis')),
         'payload' => $block, 'status' => 'started',
     ]);
-    $variant->increment('inventory_write_version');
+    $variant->forceFill(['inventory_write_version' => 50])->saveQuietly();
     $service = app(StackBundleSellabilityService::class);
     expect($service->checkPeriodically()['shopify_stack_verification_failures'])->toBe(1)
         ->and($shopify->mutations)->toBe([])

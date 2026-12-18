@@ -91,14 +91,19 @@ final class InventoryWriteIntents
         }
 
         // Old rows have only a hash. Match known batch keys exactly within a
-        // bounded search of recent versions and pre-dispatch queue timestamps.
+        // bounded search of early and recent versions and pre-dispatch queue timestamps.
         $current = (int) $variant->inventory_write_version;
-        $versions = range($current, max(0, $current - 16));
+        $versions = array_unique([
+            ...range($current, max(0, $current - 16)),
+            ...range(0, min(16, $current)),
+        ]);
         $batches = ['stack_sellability_live', 'stack_sellability_retry'];
         if ($intent->created_at !== null) {
-            $created = $intent->created_at->timestamp;
+            // Queue batch names use the application time zone, even when the
+            // persisted timestamp is presented as UTC.
+            $created = $intent->created_at->toImmutable()->setTimezone(config('app.timezone'));
             for ($seconds = 0; $seconds <= 900; $seconds++) {
-                $batches[] = 'stack_sellability_'.date('YmdHis', $created - $seconds);
+                $batches[] = 'stack_sellability_'.$created->subSeconds($seconds)->format('YmdHis');
             }
         }
         foreach ($batches as $candidate) {
