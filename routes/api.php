@@ -2,7 +2,9 @@
 
 use App\Http\Controllers\EngravedBeadProcurementContractController;
 use App\Http\Controllers\ExternalAgentLifestyleController;
+use App\Http\Controllers\ExternalAgentProcurementController;
 use App\Http\Controllers\ExternalAgentProductController;
+use App\Http\Controllers\ExternalAgentStockPredictionController;
 use App\Http\Controllers\ProcurementPredictionController;
 use App\Http\Controllers\ShopifyAnalyticsExportController;
 use App\Http\Middleware\RequireExternalAgentToken;
@@ -16,6 +18,12 @@ Route::middleware([RequireExternalAgentToken::class])->prefix('v1')->group(funct
         Route::get('/products/{id}', [ExternalAgentProductController::class, 'product'])->whereNumber('id');
         Route::get('/product-drafts', [ExternalAgentProductController::class, 'drafts']);
         Route::get('/product-drafts/{id}', [ExternalAgentProductController::class, 'draft'])->whereNumber('id');
+        Route::get('/purchase-orders', [ExternalAgentProcurementController::class, 'index']);
+        Route::get('/purchase-orders/{id}', [ExternalAgentProcurementController::class, 'show'])->whereNumber('id');
+        Route::get('/procurement/skus/{sku}', [ExternalAgentProcurementController::class, 'sku'])->where('sku', '[^/]+');
+        Route::get('/stock-predictions', [ExternalAgentStockPredictionController::class, 'index']);
+        Route::get('/stock-predictions/inputs', [ExternalAgentStockPredictionController::class, 'inputs']);
+        Route::get('/stock-predictions/{sku}', [ExternalAgentStockPredictionController::class, 'sku'])->where('sku', '[^/]+');
     });
 
     // The application limiter is the operational control. This route ceiling stays

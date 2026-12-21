@@ -24,6 +24,16 @@ return [
     // Optional local, test or staging fixtures. Persisted evidence takes precedence.
     'original_sources' => [],
     'source_url_ttl_minutes' => 15,
+    // Agent names from token_hashes that may call the read-only procurement routes.
+    'procurement_readers' => array_values(array_filter(array_map(
+        static fn (string $name): string => strtolower(trim($name)),
+        explode(',', (string) env('EXTERNAL_AGENT_PROCUREMENT_READERS', ''))
+    ))),
+    // Agent names from token_hashes that may call the read-only stock prediction routes.
+    'stock_prediction_readers' => array_values(array_filter(array_map(
+        static fn (string $name): string => strtolower(trim($name)),
+        explode(',', (string) env('EXTERNAL_AGENT_STOCK_PREDICTION_READERS', ''))
+    ))),
     'lifestyle_acceptance' => [
         'requirements' => [
             'mime_types' => ['image/jpeg', 'image/png'],
