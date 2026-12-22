@@ -110,6 +110,11 @@ class ProductResource extends Resource
                 ->columnSpanFull()
                 ->schema([
                 Tabs\Tab::make('Details')->schema([
+                    Forms\Components\ViewField::make('sales_channels')
+                        ->view('filament.forms.product-sales-channels')
+                        ->dehydrated(false)
+                        ->visible(fn (?Product $record): bool => $record !== null)
+                        ->columnSpanFull(),
                     Grid::make(3)->schema([
                         Section::make()->schema([
                             TextInput::make('handle')
