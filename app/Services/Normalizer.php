@@ -136,6 +136,7 @@ final class Normalizer
                 if ($product) {
                     $approvalVersionBeforeImport = (int) ($product->approval_version ?? 1);
                     $product->fill($payload);
+                    app(\App\Services\PersistentProductTags::class)->restoreAfterInbound($product);
                     if ($stageExistingProductUpdates) {
                         $product->save();
                         $product->refresh();
@@ -147,6 +148,8 @@ final class Normalizer
                     }
                 } else {
                     $product = Product::create($payload);
+                    app(\App\Services\PersistentProductTags::class)->restoreAfterInbound($product);
+                    $product->saveQuietly();
                 }
 
                 // Variants (include primary row if it contains variant data)

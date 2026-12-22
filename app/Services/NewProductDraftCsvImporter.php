@@ -79,6 +79,9 @@ final class NewProductDraftCsvImporter
             'tags' => 'tags',
             'additional tag' => 'additional_tags',
             'additional tags' => 'additional_tags',
+            'engraved options' => 'engraved_options',
+            'lr engraved options' => 'engraved_options',
+            'engraved option' => 'engraved_options',
             'collection' => 'collection_prepopulation',
             'collection tag' => 'collection_prepopulation',
             'collection tags' => 'collection_prepopulation',
@@ -340,6 +343,9 @@ final class NewProductDraftCsvImporter
                 [$data, $appliedCollectionRule] = $this->applyCollectionPrepopulation($data);
                 $data = $this->mergeImportedTagSources($data);
                 [$data, $additionalTags] = $this->pullAdditionalTags($data);
+                $engravedRaw = array_key_exists('engraved_options', $data) ? $data['engraved_options'] : null;
+                $engravedColumnPresent = array_key_exists('engraved_options', $data);
+                unset($data['engraved_options']);
                 if ($appliedCollectionRule === true) {
                     $prepopulationApplied++;
                 } elseif ($appliedCollectionRule === false) {
@@ -533,9 +539,28 @@ final class NewProductDraftCsvImporter
                     ], $selection);
                     $payload[StyleEditSelection::KEY] = $looks->decision($selection, $draft, $existing);
                 } elseif (StyleEditSelection::enabled() && array_key_exists('tags', $data)) {
-                    $data['tags'] = app(StyleEditSelection::class)->apply($data['tags'], StyleEditSelection::looks($draft?->tags));
+                    $data['tags'] = app(StyleEditSelection::class)->apply(
+                        [
+                            ...TagNormalizer::parseTokens($draft?->tags),
+                            ...TagNormalizer::parseTokens($data['tags'] ?? null),
+                        ],
+                        StyleEditSelection::looks($draft?->tags)
+                    );
                 }
                 $data = $this->appendAdditionalTags($data, $additionalTags, $draft instanceof NewProductDraft ? $draft : null);
+                try {
+                    [$engravedOptions, $engravedProvided] = $this->resolveImportedEngravedOptions(
+                        $engravedColumnPresent,
+                        $engravedRaw,
+                        $draft instanceof NewProductDraft ? $draft : null
+                    );
+                } catch (ValidationException $exception) {
+                    throw app(EngravedOptionSelection::class)->invalid(
+                        'Row '.($rowOffset + 1)." ({$seoReference}). ".collect($exception->errors())->flatten()->first()
+                    );
+                }
+                $data = $this->applyImportedEngravedOptions($data, $engravedOptions, $engravedProvided, $draft instanceof NewProductDraft ? $draft : null);
+                $data = $this->mergePersistentDraftTags($data, $draft instanceof NewProductDraft ? $draft : null, $additionalTags);
                 $seoRules = [
                     'draft_seo_title' => [
                         'label' => 'SEO title',
@@ -775,6 +800,88 @@ final class NewProductDraftCsvImporter
             ? TagNormalizer::parseTokens(is_string($data['tags'] ?? null) ? $data['tags'] : null)
             : TagNormalizer::parseTokens($draft?->tags);
         $data['tags'] = TagNormalizer::normalizeFromArray([...$base, ...$additionalTags]);
+
+        return $data;
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     * @return array{0: array<string, mixed>, 1: array<int, string>, 2: bool}
+     */
+    /**
+     * @return array{0: array<int, string>, 1: bool}
+     */
+    private function resolveImportedEngravedOptions(bool $columnPresent, mixed $raw, ?NewProductDraft $draft): array
+    {
+        if (! $columnPresent || ! is_string($raw) || trim($raw) === '') {
+            return [app(EngravedOptionSelection::class)->selected($draft), false];
+        }
+
+        return [app(EngravedOptionSelection::class)->validate($raw), true];
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     * @param  array<int, string>  $engravedOptions
+     * @return array<string, mixed>
+     */
+    private function applyImportedEngravedOptions(array $data, array $engravedOptions, bool $engravedProvided, ?NewProductDraft $draft): array
+    {
+        if ($engravedProvided) {
+            $data['engraved_options'] = $engravedOptions === [] ? null : implode(', ', $engravedOptions);
+        } elseif ($draft && filled($draft->engraved_options)) {
+            $data['engraved_options'] = $draft->engraved_options;
+        } elseif ($engravedOptions !== []) {
+            $data['engraved_options'] = implode(', ', $engravedOptions);
+        }
+
+        if (! $engravedProvided && $engravedOptions === []) {
+            return $data;
+        }
+
+        $base = array_key_exists('tags', $data)
+            ? (is_string($data['tags'] ?? null) ? $data['tags'] : null)
+            : $draft?->tags;
+        $data['tags'] = app(EngravedOptionSelection::class)->apply($base, $engravedOptions);
+
+        return $data;
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     * @param  array<int, string>  $additionalTags
+     * @return array<string, mixed>
+     */
+    private function mergePersistentDraftTags(array $data, ?NewProductDraft $draft, array $additionalTags): array
+    {
+        $persistent = app(PersistentProductTags::class);
+        if ($additionalTags !== []) {
+            $existing = TagNormalizer::parseTokens($draft?->additional_tags);
+            $data['additional_tags'] = TagNormalizer::normalizeFromArray([...$existing, ...$additionalTags]);
+        } elseif ($draft && filled($draft->additional_tags)) {
+            $data['additional_tags'] = $draft->additional_tags;
+        }
+
+        $record = $draft ?? new NewProductDraft;
+        if (isset($data['additional_tags'])) {
+            $record->additional_tags = $data['additional_tags'];
+        }
+        if (array_key_exists('engraved_options', $data)) {
+            $record->engraved_options = $data['engraved_options'];
+        }
+
+        $previous = TagNormalizer::parseTokens($draft?->tags);
+        $generated = TagNormalizer::parseTokens(is_string($data['tags'] ?? null) ? $data['tags'] : null);
+        if ($previous !== [] && ! array_key_exists('tags', $data)) {
+            $generated = $previous;
+        } elseif ($previous !== []) {
+            $generated = $persistent->preserveUnmanaged($generated, $previous);
+        }
+
+        $data['tags'] = $persistent->mergeIntoTags(
+            TagNormalizer::normalizeFromArray($generated),
+            $record
+        );
 
         return $data;
     }

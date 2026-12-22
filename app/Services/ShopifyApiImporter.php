@@ -47,9 +47,13 @@ final class ShopifyApiImporter
 
         $rowIndex = 0;
         $styleEditTags = [];
+        $engravedTags = [];
         foreach ($this->fetchProducts() as $product) {
             foreach (StyleEditSelection::looks((array) ($product['tags'] ?? [])) as $tag) {
                 $styleEditTags[$tag] = $tag;
+            }
+            foreach (EngravedOptionSelection::tags((array) ($product['tags'] ?? [])) as $tag) {
+                $engravedTags[$tag] = $tag;
             }
             $handle = trim((string) data_get($product, 'handle', ''));
             $shopifyId = trim((string) data_get($product, 'id', ''));
@@ -74,6 +78,7 @@ final class ShopifyApiImporter
         }
 
         app(StyleEditSelection::class)->discover(array_values($styleEditTags));
+        app(EngravedOptionSelection::class)->discover(array_values($engravedTags));
         $this->storeCollections($import);
 
         $this->normalizer->buildNormalizedTables($import);

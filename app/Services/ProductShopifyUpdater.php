@@ -343,6 +343,15 @@ final class ProductShopifyUpdater
             true,
             $product->type,
         );
+        $saleProduct = $product->replicate();
+        $saleProduct->tags = TagNormalizer::normalizeFromArray($tags);
+        $saleProduct->additional_tags = $product->additional_tags;
+        $saleProduct->engraved_options = $product->engraved_options;
+        $tags = $this->concurrentShopifyTags(
+            $product,
+            $productId,
+            app(\App\Services\PersistentProductTags::class)->tagsForProduct($saleProduct),
+        );
 
         $productData = $this->graphql($this->productUpdateMutation(), [
             'input' => [
@@ -2217,6 +2226,11 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
             ?? $this->valueFromRow($primaryData, HeaderStore::STATUS, 'draft');
         $tagsRaw = $this->nullIfEmpty($product->tags)
             ?? $this->valueFromRow($primaryData, HeaderStore::TAGS, null);
+        if ($tagsRaw !== null) {
+            $tagsRaw = TagNormalizer::normalizeFromArray(
+                app(\App\Services\PersistentProductTags::class)->tagsForProduct($product)
+            ) ?? $tagsRaw;
+        }
 
         $productCategory = $this->nullIfEmpty($product->product_category)
             ?? $this->valueFromRow($primaryData, HeaderStore::PRODUCT_CATEGORY, null);
@@ -2259,7 +2273,7 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
         }
         if (! $styleEditDraft && $syncProduct && $this->coreFieldEnabled($coreFields, self::CORE_FIELD_TAGS) && $tagsRaw !== null) {
             // Defer age filtering until the mutation-target lock is held with $productId.
-            $pendingTags = TagNormalizer::parseTokens((string) $tagsRaw);
+            $pendingTags = $this->concurrentShopifyTags($product, $productId, TagNormalizer::parseTokens((string) $tagsRaw));
             $input['tags'] = $pendingTags;
         }
         if ($syncProduct && $this->coreFieldEnabled($coreFields, self::CORE_FIELD_STATUS) && $statusRaw !== null) {
@@ -2329,6 +2343,24 @@ GQL, ['id' => $variantId, 'after' => $cursor]);
                 throw new \RuntimeException('Style Edit tags differ between the approved product and its draft. Review the draft before publishing.');
             }
             app(StyleEditPublisher::class)->publish($styleEditDraft, $productId);
+            $persistent = app(\App\Services\PersistentProductTags::class);
+            $persistentTags = TagNormalizer::normalizeFromArray([
+                ...$persistent->additionalTokens($product),
+                ...$persistent->engravedTokens($product),
+                ...$persistent->additionalTokens($styleEditDraft),
+                ...$persistent->engravedTokens($styleEditDraft),
+            ]);
+            if ($persistentTags !== null) {
+                app(AdditionalProductTags::class)->appendToExistingProduct(
+                    $productId,
+                    $persistentTags,
+                    $product,
+                );
+            }
+            $product->tags = $persistent->mergeIntoTags($product->tags, $product);
+            $product->saveQuietly();
+            $styleEditDraft->tags = $persistent->mergeIntoTags($styleEditDraft->tags, $styleEditDraft);
+            NewProductDraft::withoutEvents(fn () => $styleEditDraft->save());
         }
 
         if (count($input) > 1) {
@@ -7409,6 +7441,24 @@ GQL;
                 }
             })
             ->exists();
+    }
+
+    /**
+     * @param  array<int, string>  $desired
+     * @return array<int, string>
+     */
+    private function concurrentShopifyTags(Product $product, string $productId, array $desired): array
+    {
+        $persistent = app(\App\Services\PersistentProductTags::class);
+        $previous = TagNormalizer::parseTokens((string) ($product->getOriginal('tags') ?? $product->tags ?? ''));
+
+        try {
+            $live = app(AdditionalProductTags::class)->currentTags($productId);
+        } catch (\Throwable) {
+            return $persistent->tagsForProduct($product) ?: $desired;
+        }
+
+        return $persistent->concurrentMerge($desired, $live, $previous, $product);
     }
 
     private function isBlockedByShopifyMissingDraft(Product $product): bool

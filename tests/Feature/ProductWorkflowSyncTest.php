@@ -3267,7 +3267,7 @@ it('replaces a plain-text draft id definition before creating the product', func
         }
 
         if (str_contains($query, 'mutation ProductSetCreate')) {
-            expect($variables['input']['metafields'][0]['type'])->toBe('id');
+            expect(collect($variables['input']['metafields'])->firstWhere('key', 'creation_key')['type'] ?? null)->toBe('id');
 
             return Http::response(['data' => ['productSet' => [
                 'product' => createdDraftProduct(
@@ -3353,7 +3353,7 @@ it('recovers a lost productSet response without creating the product again', fun
         if (str_contains($query, 'productByIdentifier')) {
             $identifierCalls++;
 
-            return Http::response(['data' => ['productByIdentifier' => $identifierCalls === 1 ? null : createdDraftProduct(
+            return Http::response(['data' => ['productByIdentifier' => $productSetCalls === 0 ? null : createdDraftProduct(
                 $draft,
                 'gid://shopify/Product/1601',
                 'lost-response-bracelet',
@@ -3372,6 +3372,20 @@ it('recovers a lost productSet response without creating the product again', fun
             $productSetCalls++;
 
             return Http::response(['errors' => [['message' => 'response lost']]], 500);
+        }
+
+        if (str_contains($query, 'query AdditionalProductTags')) {
+            return Http::response(['data' => ['product' => [
+                'id' => 'gid://shopify/Product/1601',
+                'tags' => [],
+            ]]]);
+        }
+
+        if (str_contains($query, 'tagsAdd')) {
+            return Http::response(['data' => ['tagsAdd' => [
+                'node' => ['id' => 'gid://shopify/Product/1601'],
+                'userErrors' => [],
+            ]]]);
         }
 
         throw new RuntimeException('Unexpected Shopify GraphQL call in lost response test.');
@@ -3608,6 +3622,20 @@ it('does not overwrite inventory when the created product does not start at zero
             throw new RuntimeException('Creation attempted to overwrite inventory.');
         }
 
+        if (str_contains($query, 'query AdditionalProductTags')) {
+            return Http::response(['data' => ['product' => [
+                'id' => 'gid://shopify/Product/1801',
+                'tags' => [],
+            ]]]);
+        }
+
+        if (str_contains($query, 'tagsAdd')) {
+            return Http::response(['data' => ['tagsAdd' => [
+                'node' => ['id' => 'gid://shopify/Product/1801'],
+                'userErrors' => [],
+            ]]]);
+        }
+
         throw new RuntimeException('Unexpected Shopify GraphQL call in existing inventory protection test.');
     });
 
@@ -3752,6 +3780,32 @@ function draftCreationLookupResponse(string $query, mixed $productByIdentifier =
         ]);
     }
 
+    if (str_contains($query, 'query AdditionalProductTags')) {
+        $id = is_array($productByIdentifier) ? (string) ($productByIdentifier['id'] ?? '') : '';
+
+        return Http::response([
+            'data' => [
+                'product' => [
+                    'id' => $id !== '' ? $id : 'gid://shopify/Product/0',
+                    'tags' => [],
+                ],
+            ],
+        ]);
+    }
+
+    if (str_contains($query, 'tagsAdd')) {
+        $id = is_array($productByIdentifier) ? (string) ($productByIdentifier['id'] ?? '') : '';
+
+        return Http::response([
+            'data' => [
+                'tagsAdd' => [
+                    'node' => ['id' => $id !== '' ? $id : 'gid://shopify/Product/0'],
+                    'userErrors' => [],
+                ],
+            ],
+        ]);
+    }
+
     return null;
 }
 
@@ -3789,6 +3843,7 @@ function createdDraftProduct(
         'handle' => $handle,
         'status' => 'DRAFT',
         'metafield' => ['value' => (string) $draft->id],
+        'creationKey' => filled($draft->shopify_creation_key) ? ['value' => (string) $draft->shopify_creation_key] : null,
         'variants' => [
             'nodes' => [[
                 'id' => $variantId,

@@ -43,7 +43,8 @@ it('appends additional tags onto the generated tags', function (): void {
         ->and($tags)->toContain('all-products')
         ->and(array_count_values($tags)['deep-water-days'])->toBe(1)
         ->and(array_count_values($tags)['wildflower-coast'])->toBe(1)
-        ->and(Schema::hasColumn('new_product_drafts', 'additional_tags'))->toBeFalse();
+        ->and(Schema::hasColumn('new_product_drafts', 'additional_tags'))->toBeTrue()
+        ->and(NewProductDraft::query()->where('sku', 'AT-NEW')->sole()->additional_tags)->toContain('deep-water-days');
 });
 
 it('appends additional tags on top of tags already stored on the draft', function (): void {
@@ -546,6 +547,7 @@ function additionalTagsCreatedProduct(NewProductDraft $draft): array
         'handle' => 'deep-water-bracelet',
         'status' => 'DRAFT',
         'metafield' => ['value' => (string) $draft->id],
+        'creationKey' => filled($draft->fresh()->shopify_creation_key) ? ['value' => (string) $draft->fresh()->shopify_creation_key] : null,
         'variants' => ['nodes' => [[
             'id' => 'gid://shopify/ProductVariant/1402',
             'sku' => $sku,

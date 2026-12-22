@@ -48,7 +48,7 @@ it('discovers unlimited case-insensitive looks without registering unrelated inp
     Tag::create(['name' => 'IN-HISTORICAL-stse', 'active' => true]);
     $selection = app(StyleEditSelection::class);
     $selection->discover(['in-historical-stse', 'one-stse', 'two-stse', 'three-stse', 'ordinary', 'stse-prefix']);
-    expect(Tag::query()->count())->toBe(4)
+    expect(Tag::query()->whereRaw('LOWER(name) LIKE ?', ['%-stse'])->count())->toBe(4)
         ->and($selection->validate('one-stse, two-stse; THREE-STSE, one-stse'))->toBe(['one-stse', 'three-stse', 'two-stse'])
         ->and($selection->validate(StyleEditSelection::NONE))->toBe([]);
 

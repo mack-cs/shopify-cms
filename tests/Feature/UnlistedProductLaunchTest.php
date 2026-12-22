@@ -178,6 +178,7 @@ it('sends an unlisted launch to Shopify with its price inventory seo and image',
                     'handle' => 'amethyst-allure',
                     'status' => 'ACTIVE',
                     'metafield' => ['value' => (string) $draft->id],
+                    'creationKey' => filled($draft->fresh()->shopify_creation_key) ? ['value' => (string) $draft->fresh()->shopify_creation_key] : null,
                     'variants' => ['nodes' => [[
                         'id' => 'gid://shopify/ProductVariant/501',
                         'sku' => 'LABN3',

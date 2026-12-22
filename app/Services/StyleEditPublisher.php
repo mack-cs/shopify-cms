@@ -94,18 +94,26 @@ final class StyleEditPublisher
         DB::transaction(function () use ($draft, $gid, $revision, $tags, $desired): void {
             $current = NewProductDraft::query()->lockForUpdate()->findOrFail($draft->id);
             $this->assertCurrent($current, $revision);
-            $confirmed = TagNormalizer::normalizeFromArray($tags);
+            $persistent = app(PersistentProductTags::class);
+            $confirmed = $persistent->mergeIntoTags(TagNormalizer::normalizeFromArray($tags), $current);
             $state = ['none' => $desired === [], 'baseline' => $desired];
             NewProductDraft::withoutEvents(fn () => $current->update([
                 'tags' => $confirmed, 'payload' => array_replace($current->payload ?? [], [StyleEditSelection::KEY => $state]),
             ]));
             $product = Product::query()->where('shopify_id', $gid)->latest('id')->first();
             if ($product) {
-                Product::withoutEvents(fn () => $product->update(['tags' => $confirmed]));
+                $product->additional_tags = $product->additional_tags ?: $current->additional_tags;
+                $product->engraved_options = $product->engraved_options ?: $current->engraved_options;
+                $productTags = $persistent->mergeIntoTags($confirmed, $product);
+                Product::withoutEvents(fn () => $product->update([
+                    'tags' => $productTags,
+                    'additional_tags' => $product->additional_tags,
+                    'engraved_options' => $product->engraved_options,
+                ]));
                 $row = ShopifyRow::query()->where('import_id', $product->import_id)
                     ->where('handle', $product->handle)->where('row_type', 'product_primary')->first();
                 if ($row) {
-                    $row->update(['data' => array_replace($row->data ?? [], [HeaderStore::TAGS => $confirmed])]);
+                    $row->update(['data' => array_replace($row->data ?? [], [HeaderStore::TAGS => $productTags])]);
                 }
             }
         });

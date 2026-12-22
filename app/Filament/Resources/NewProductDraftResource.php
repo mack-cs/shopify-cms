@@ -818,6 +818,7 @@ class NewProductDraftResource extends Resource
                                 ->options(function (Get $get): array {
                                     $options = Tag::query()
                                         ->when(StyleEditSelection::enabled(), fn ($query) => $query->whereRaw('LOWER(name) NOT LIKE ?', ['%-stse']))
+                                        ->whereRaw('LOWER(name) NOT LIKE ?', ['%-engrave'])
                                         ->orderBy('name')->pluck('name', 'name')->all();
 
                                     if (StyleEditSelection::enabled()) {
@@ -1423,6 +1424,7 @@ class NewProductDraftResource extends Resource
                             return 'This product already exists. Image is read-only here and synced product images take priority.';
                         })
                         ->visible(fn (Get $get, ?NewProductDraft $record): bool => self::draftImageLocked($get, $record)),
+                    self::engravedOptionsSelect(),
                     self::styleEditSelect()
                         ->live()
                         ->afterStateHydrated(function (Select $component, ?NewProductDraft $record, Get $get, callable $set): void {
@@ -7048,16 +7050,50 @@ class NewProductDraftResource extends Resource
         );
         unset($data['extra_shopify_fields']);
 
+        $engravedSelection = $data['engraved_options'] ?? null;
+        $engravedProvided = array_key_exists('engraved_options', $data);
+        unset($data['engraved_options']);
+
         $data = self::applyDraftSaleAndBundleData($data, $record);
 
         if ($record) {
             $data = self::removeConflictingDraftInputs($data, $record);
         }
 
+        $persistent = app(\App\Services\PersistentProductTags::class);
+        $engraved = app(\App\Services\EngravedOptionSelection::class);
+        if ($engravedProvided) {
+            $selectedEngraved = $engraved->validate($engravedSelection);
+            $data['engraved_options'] = $selectedEngraved === [] ? '' : implode(', ', $selectedEngraved);
+            $data['tags'] = $engraved->apply($data['tags'] ?? $record?->tags, $selectedEngraved);
+        } elseif ($record) {
+            $data['engraved_options'] = $record->engraved_options;
+            $data['tags'] = $engraved->apply($data['tags'] ?? $record->tags, $engraved->selected($record));
+        }
+        if ($record && filled($record->additional_tags)) {
+            $submitted = TagNormalizer::parseTokens(is_string($data['tags'] ?? null) ? $data['tags'] : $record->tags);
+            $kept = array_values(array_intersect($persistent->additionalTokens($record), $submitted));
+            $data['additional_tags'] = $kept === [] ? null : implode(', ', $kept);
+            $recordForMerge = $record->replicate();
+            $recordForMerge->additional_tags = $data['additional_tags'];
+            $recordForMerge->engraved_options = array_key_exists('engraved_options', $data)
+                ? $data['engraved_options']
+                : $record->engraved_options;
+            $data['tags'] = $persistent->mergeIntoTags($data['tags'] ?? $record->tags, $recordForMerge);
+        }
+
         if (StyleEditSelection::enabled()) {
             $looks = app(StyleEditSelection::class);
             $selected = $looks->validate($selection);
             $data['tags'] = $looks->apply($data['tags'] ?? $record?->tags, $selected);
+            $recordForMerge = ($record ?? new NewProductDraft)->replicate();
+            $recordForMerge->additional_tags = array_key_exists('additional_tags', $data)
+                ? $data['additional_tags']
+                : $record?->additional_tags;
+            $recordForMerge->engraved_options = array_key_exists('engraved_options', $data)
+                ? $data['engraved_options']
+                : $record?->engraved_options;
+            $data['tags'] = $persistent->mergeIntoTags($data['tags'], $recordForMerge);
             $decision = $looks->decision($selected, $record);
             if ($reviewedShopifyLooks && filled($record?->shopify_id)) {
                 try {
@@ -7087,6 +7123,23 @@ class NewProductDraftResource extends Resource
             self::normalizeTagList($tags),
             StyleEditSelection::looks(is_array($selection) ? $selection : []),
         ));
+    }
+
+    public static function engravedOptionsSelect(): Select
+    {
+        return Select::make('engraved_options')
+            ->label('Engraved Options')
+            ->multiple()
+            ->searchable()
+            ->preload()
+            ->placeholder('No engraving options')
+            ->options(fn (): array => app(\App\Services\EngravedOptionSelection::class)->options())
+            ->afterStateHydrated(function (Select $component, $state, ?NewProductDraft $record): void {
+                $component->state(app(\App\Services\EngravedOptionSelection::class)->selected($record));
+            })
+            ->dehydrateStateUsing(function ($state): ?array {
+                return is_array($state) ? array_values($state) : [];
+            });
     }
 
     public static function styleEditSelect(): Select
@@ -9135,9 +9188,10 @@ class NewProductDraftResource extends Resource
     {
         $headers = array_values(array_filter(
             $headers,
-            fn (string $header): bool => strcasecmp(trim($header), 'Additional Tags') !== 0
+            fn (string $header): bool => ! in_array(strtolower(trim($header)), ['additional tags', 'lr engraved options', 'engraved options'], true)
         ));
         $headers[] = 'Additional Tags';
+        $headers[] = 'LR Engraved Options';
 
         return $headers;
     }

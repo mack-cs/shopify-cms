@@ -961,6 +961,15 @@ Artisan::command('stse:sync-reference', function (): int {
 Schedule::command('stse:sync-reference')->everyFiveMinutes()->withoutOverlapping(5)
     ->when(fn (): bool => StyleEditSelection::enabled());
 
+Artisan::command('engrave:sync-reference', function (): int {
+    app(\App\Services\GoogleSheets\EngravedOptionReferenceSync::class)->sync();
+    $this->info('LR Engraved Options reference is up to date.');
+
+    return 0;
+})->purpose('Reconcile the New In engraved options dropdown with discovered Shopify tags');
+
+Schedule::command('engrave:sync-reference')->everyFiveMinutes()->withoutOverlapping(5);
+
 Schedule::command('procurement:remind-pending-receipt-pushes')
     ->everyFiveMinutes()
     ->timezone((string) config('procurement.timezone', 'Africa/Johannesburg'))

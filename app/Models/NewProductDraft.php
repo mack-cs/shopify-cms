@@ -5,6 +5,7 @@ namespace App\Models;
 use App\Services\CategoryTypeMap;
 use App\Services\HeaderStore;
 use App\Services\NewInTagService;
+use App\Services\PersistentProductTags;
 use App\Services\ProductTagProvenanceService;
 use App\Services\SaleTagService;
 use App\Services\StackSynchronizationBoundary;
@@ -88,6 +89,7 @@ class NewProductDraft extends Model
     protected $fillable = [
         'handle',
         'shopify_id',
+        'shopify_creation_key',
         'sku',
         'title',
         'lifestyle_image_position',
@@ -97,6 +99,8 @@ class NewProductDraft extends Model
         'google_product_category',
         'type',
         'tags',
+        'additional_tags',
+        'engraved_options',
         'is_on_sale',
         'color_string',
         'status',
@@ -193,6 +197,8 @@ class NewProductDraft extends Model
                 );
                 $draft->tags = TagNormalizer::normalizeFromArray($assigned);
             }
+
+            app(PersistentProductTags::class)->syncFromCurrentTags($draft);
         });
 
         static::saving(function (NewProductDraft $draft): void {
@@ -219,6 +225,8 @@ class NewProductDraft extends Model
             } else {
                 $draft->applyDefaultSaleTags();
             }
+
+            app(PersistentProductTags::class)->syncFromCurrentTags($draft);
         });
 
         static::saved(function (NewProductDraft $draft): void {

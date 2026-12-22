@@ -8,10 +8,15 @@ use App\Services\EngravedBeads\EngravedBeadConfiguration;
 use App\Services\Inventory\InventoryAuditContext;
 use App\Services\Inventory\InventoryAuditRecorder;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 
 final class NewProductDraftShopifyCreator
 {
     private bool $draftIdentifierReady = false;
+
+    private bool $creationIdentifierReady = false;
 
     private ?string $resolvedLocationId = null;
 
@@ -289,7 +294,7 @@ final class NewProductDraftShopifyCreator
                 'image_missing' => false,
             ];
         }
-        $tags = TagNormalizer::parseTokens((string) ($draft->tags ?? ''));
+        $tags = TagNormalizer::parseTokens((string) (app(\App\Services\PersistentProductTags::class)->mergeIntoTags($draft->tags, $draft) ?? ''));
 
         $input = $this->unlistedUpdateInput($draft, $remote);
         if (StyleEditSelection::enabled()) {
@@ -352,7 +357,7 @@ final class NewProductDraftShopifyCreator
      */
     private function unlistedUpdateInput(NewProductDraft $draft, array $remote): array
     {
-        $input = $this->productSetInput($draft, false);
+        $input = $this->productSetInput($draft, false, false);
         unset($input['handle']);
         $input['id'] = $remote['id'];
         $input['status'] = 'ACTIVE';
@@ -494,6 +499,8 @@ GQL;
     {
         app(StyleEditSelection::class)->assertClassified($draft);
         $this->ensureDraftIdentifierDefinition();
+        $this->ensureCreationIdentifierDefinition();
+        $this->ensureCreationKey($draft);
 
         $existing = $this->findProductForDraft($draft);
         if (is_array($existing)) {
@@ -657,7 +664,7 @@ GQL;
     /**
      * @return array<string, mixed>
      */
-    private function productSetInput(NewProductDraft $draft, bool $includeInventory = true): array
+    private function productSetInput(NewProductDraft $draft, bool $includeInventory = true, bool $includeIdentity = true): array
     {
         $price = $this->priceForShopify($draft);
         $input = [
@@ -671,8 +678,11 @@ GQL;
                 'values' => [['name' => 'Default Title']],
             ]],
             'variants' => [$this->variantSetInput($draft, (string) $price, $includeInventory)],
-            'metafields' => $this->metafields($draft),
         ];
+        $metafields = $this->metafields($draft, $includeIdentity);
+        if ($metafields !== []) {
+            $input['metafields'] = $metafields;
+        }
 
         $description = trim((string) ($draft->body_html ?? ''));
         if ($description !== '') {
@@ -687,7 +697,7 @@ GQL;
             $input['productType'] = $type;
         }
 
-        $tags = TagNormalizer::parseTokens((string) ($draft->tags ?? ''));
+        $tags = TagNormalizer::parseTokens((string) (app(\App\Services\PersistentProductTags::class)->mergeIntoTags($draft->tags, $draft) ?? ''));
         if (StyleEditSelection::enabled()) {
             $tags = array_values(array_diff($tags, ['no-applicable-look']));
         }
@@ -751,14 +761,25 @@ GQL;
     /**
      * @return array<int, array<string, string>>
      */
-    private function metafields(NewProductDraft $draft): array
+    private function metafields(NewProductDraft $draft, bool $includeIdentity = true): array
     {
-        $metafields = [[
-            'namespace' => 'cms',
-            'key' => 'draft_id',
-            'type' => 'id',
-            'value' => (string) $draft->id,
-        ]];
+        $metafields = [];
+        if ($includeIdentity) {
+            $metafields[] = [
+                'namespace' => 'cms',
+                'key' => 'creation_key',
+                'type' => 'id',
+                'value' => $this->ensureCreationKey($draft),
+            ];
+            if ($this->legacyDraftIdAvailable($draft)) {
+                $metafields[] = [
+                    'namespace' => 'cms',
+                    'key' => 'draft_id',
+                    'type' => 'id',
+                    'value' => (string) $draft->id,
+                ];
+            }
+        }
         $uvp = $this->richTextMetafieldValue((string) ($draft->uvp_short_paragraph ?? ''));
         if ($uvp !== null) {
             $metafields[] = [
@@ -786,18 +807,15 @@ GQL;
      */
     private function findProductForDraft(NewProductDraft $draft): ?array
     {
-        $identified = $this->client->graphql($this->productByIdentifierQuery(), [
-            'identifier' => [
-                'customId' => [
-                    'namespace' => 'cms',
-                    'key' => 'draft_id',
-                    'value' => (string) $draft->id,
-                ],
-            ],
-        ]);
-        $product = $identified['productByIdentifier'] ?? null;
-        if (is_array($product) && trim((string) ($product['id'] ?? '')) !== '') {
-            return $product;
+        $creationKey = $this->ensureCreationKey($draft);
+        $byCreationKey = $this->productByCustomId('creation_key', $creationKey);
+        if (is_array($byCreationKey) && $this->productBelongsToDraft($draft, $byCreationKey)) {
+            return $byCreationKey;
+        }
+
+        $byDraftId = $this->productByCustomId('draft_id', (string) $draft->id);
+        if (is_array($byDraftId) && $this->productBelongsToDraft($draft, $byDraftId)) {
+            return $byDraftId;
         }
 
         $sku = trim((string) ($draft->sku ?? ''));
@@ -813,15 +831,35 @@ GQL;
                 continue;
             }
             $candidate = $node['product'] ?? null;
-            if (! is_array($candidate)) {
-                continue;
-            }
-            if (trim((string) data_get($candidate, 'metafield.value', '')) === (string) $draft->id) {
+            if (is_array($candidate) && $this->productBelongsToDraft($draft, $candidate)) {
                 return $candidate;
             }
         }
 
         return null;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function productByCustomId(string $key, string $value): ?array
+    {
+        if ($value === '') {
+            return null;
+        }
+
+        $identified = $this->client->graphql($this->productByIdentifierQuery(), [
+            'identifier' => [
+                'customId' => [
+                    'namespace' => 'cms',
+                    'key' => $key,
+                    'value' => $value,
+                ],
+            ],
+        ]);
+        $product = $identified['productByIdentifier'] ?? null;
+
+        return is_array($product) && trim((string) ($product['id'] ?? '')) !== '' ? $product : null;
     }
 
     private function conflictingSku(NewProductDraft $draft): ?string
@@ -838,8 +876,8 @@ GQL;
             if (! is_array($node) || ! $this->sameSku((string) ($node['sku'] ?? ''), $sku)) {
                 continue;
             }
-            $marker = trim((string) data_get($node, 'product.metafield.value', ''));
-            if ($marker === (string) $draft->id) {
+            $candidate = $node['product'] ?? null;
+            if (is_array($candidate) && $this->productBelongsToDraft($draft, $candidate)) {
                 continue;
             }
 
@@ -865,7 +903,10 @@ GQL;
             app(StyleEditPublisher::class)->publish($draft, (string) $product['id']);
         }
 
-        app(AdditionalProductTags::class)->appendToExistingProduct((string) $product['id'], $draft->tags);
+        app(AdditionalProductTags::class)->appendToExistingProduct(
+            (string) $product['id'],
+            app(\App\Services\PersistentProductTags::class)->mergeIntoTags($draft->tags, $draft)
+        );
 
         return $this->finishUnlistedLaunch($draft, $product);
     }
@@ -887,9 +928,8 @@ GQL;
             return "Shopify status is {$status}; the draft status was not changed.";
         }
 
-        $marker = trim((string) data_get($product, 'metafield.value', ''));
-        if ($marker !== (string) $draft->id) {
-            return 'The Shopify product is not marked with this CMS draft id.';
+        if (! $this->productBelongsToDraft($draft, $product)) {
+            return 'The Shopify product is not marked with this CMS draft identity.';
         }
 
         $variant = $this->matchingVariant($draft, $product);
@@ -1134,18 +1174,125 @@ GQL, ['id' => $productId, 'input' => $input], $beforeRequest);
         });
     }
 
+    private function ensureCreationKey(NewProductDraft $draft): string
+    {
+        $existing = trim((string) ($draft->shopify_creation_key ?? ''));
+        if ($existing !== '') {
+            return $existing;
+        }
+
+        if (! Schema::hasColumn('new_product_drafts', 'shopify_creation_key')) {
+            throw new \RuntimeException('The CMS draft creation key column is missing, so Shopify creation was not sent.');
+        }
+
+        $key = DB::transaction(function () use ($draft): string {
+            $locked = NewProductDraft::query()->whereKey($draft->id)->lockForUpdate()->first();
+            $current = trim((string) ($locked?->shopify_creation_key ?? ''));
+            if ($current !== '') {
+                return $current;
+            }
+
+            $generated = (string) Str::uuid();
+            if ($locked instanceof NewProductDraft) {
+                NewProductDraft::withoutEvents(function () use ($locked, $generated): void {
+                    $locked->forceFill(['shopify_creation_key' => $generated])->save();
+                });
+            }
+
+            return $generated;
+        });
+
+        $draft->shopify_creation_key = $key;
+
+        return $key;
+    }
+
+    /**
+     * @param  array<string, mixed>  $product
+     */
+    private function productBelongsToDraft(NewProductDraft $draft, array $product): bool
+    {
+        $draftKey = trim((string) ($draft->shopify_creation_key ?? ''));
+        $productKey = trim((string) data_get($product, 'creationKey.value', ''));
+        if ($draftKey !== '' && $productKey !== '') {
+            return $productKey === $draftKey && $this->productSkuMatchesDraft($draft, $product);
+        }
+        if ($productKey !== '' && $productKey !== $draftKey) {
+            return false;
+        }
+
+        $marker = trim((string) data_get($product, 'metafield.value', ''));
+
+        return $marker === (string) $draft->id && $this->productSkuMatchesDraft($draft, $product);
+    }
+
+    /**
+     * @param  array<string, mixed>  $product
+     */
+    private function productSkuMatchesDraft(NewProductDraft $draft, array $product): bool
+    {
+        $sku = trim((string) ($draft->sku ?? ''));
+        if ($sku === '') {
+            return true;
+        }
+
+        foreach ((array) data_get($product, 'variants.nodes', []) as $variant) {
+            if (! is_array($variant)) {
+                continue;
+            }
+            if ($this->sameSku((string) ($variant['sku'] ?? ''), $sku)
+                || $this->sameSku((string) data_get($variant, 'inventoryItem.sku', ''), $sku)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function legacyDraftIdAvailable(NewProductDraft $draft): bool
+    {
+        $existing = $this->productByCustomId('draft_id', (string) $draft->id);
+        if ($existing === null) {
+            return true;
+        }
+
+        return $this->productBelongsToDraft($draft, $existing);
+    }
+
     private function ensureDraftIdentifierDefinition(): void
     {
         if ($this->draftIdentifierReady) {
             return;
         }
 
-        $existing = $this->client->graphql($this->draftIdentifierDefinitionQuery(), []);
+        $this->ensureIdentifierDefinition(
+            'draft_id',
+            'CMS draft id',
+            'Legacy numeric CMS draft id. Used only when it still identifies the same product.'
+        );
+        $this->draftIdentifierReady = true;
+    }
+
+    private function ensureCreationIdentifierDefinition(): void
+    {
+        if ($this->creationIdentifierReady) {
+            return;
+        }
+
+        $this->ensureIdentifierDefinition(
+            'creation_key',
+            'CMS creation key',
+            'Durable CMS identity for Shopify product creation and retry recovery.'
+        );
+        $this->creationIdentifierReady = true;
+    }
+
+    private function ensureIdentifierDefinition(string $key, string $name, string $description): void
+    {
+        $existing = $this->client->graphql($this->draftIdentifierDefinitionQuery(), ['key' => $key]);
         $definitionId = trim((string) data_get($existing, 'metafieldDefinitions.nodes.0.id', ''));
         $definitionType = strtolower(trim((string) data_get($existing, 'metafieldDefinitions.nodes.0.type.name', '')));
         if ($definitionId !== '' && $definitionType === 'id') {
-            $this->draftIdentifierReady = true;
-
             return;
         }
 
@@ -1156,16 +1303,16 @@ GQL, ['id' => $productId, 'input' => $input], $beforeRequest);
             ]);
             $deleteError = $this->userErrorMessage($deleted['metafieldDefinitionDelete']['userErrors'] ?? [], '');
             if ($deleteError !== null) {
-                throw new \RuntimeException('The CMS draft id metafield exists as the wrong type and could not be replaced: '.$deleteError);
+                throw new \RuntimeException('The CMS '.$key.' metafield exists as the wrong type and could not be replaced: '.$deleteError);
             }
         }
 
         $created = $this->client->graphql($this->draftIdentifierDefinitionMutation(), [
             'definition' => [
-                'name' => 'CMS draft id',
+                'name' => $name,
                 'namespace' => 'cms',
-                'key' => 'draft_id',
-                'description' => 'Identifies the CMS draft that created this Shopify product.',
+                'key' => $key,
+                'description' => $description,
                 'type' => 'id',
                 'ownerType' => 'PRODUCT',
                 'capabilities' => [
@@ -1174,16 +1321,14 @@ GQL, ['id' => $productId, 'input' => $input], $beforeRequest);
             ],
         ]);
         $error = $this->userErrorMessage($created['metafieldDefinitionCreate']['userErrors'] ?? [], '');
-        if ($error !== null && ! $this->draftIdentifierDefinitionIsReady()) {
-            throw new \RuntimeException('CMS draft id metafield definition was not created: '.$error);
+        if ($error !== null && ! $this->identifierDefinitionIsReady($key)) {
+            throw new \RuntimeException('CMS '.$key.' metafield definition was not created: '.$error);
         }
-
-        $this->draftIdentifierReady = true;
     }
 
-    private function draftIdentifierDefinitionIsReady(): bool
+    private function identifierDefinitionIsReady(string $key): bool
     {
-        $existing = $this->client->graphql($this->draftIdentifierDefinitionQuery(), []);
+        $existing = $this->client->graphql($this->draftIdentifierDefinitionQuery(), ['key' => $key]);
         $definitionType = strtolower(trim((string) data_get($existing, 'metafieldDefinitions.nodes.0.type.name', '')));
 
         return $definitionType === 'id';
@@ -1300,6 +1445,7 @@ GQL, ['id' => $productId, 'input' => $input], $beforeRequest);
       handle
       status
       metafield(namespace: "cms", key: "draft_id") { value }
+      creationKey: metafield(namespace: "cms", key: "creation_key") { value }
       variants(first: 5) {
         nodes {
           id
@@ -1331,6 +1477,7 @@ query ProductByDraftIdentifier($identifier: ProductIdentifierInput!) {
     handle
     status
     metafield(namespace: "cms", key: "draft_id") { value }
+    creationKey: metafield(namespace: "cms", key: "creation_key") { value }
     variants(first: 5) {
       nodes {
         id
@@ -1359,6 +1506,7 @@ query VariantsBySku($query: String!) {
         handle
         status
         metafield(namespace: "cms", key: "draft_id") { value }
+        creationKey: metafield(namespace: "cms", key: "creation_key") { value }
         variants(first: 5) {
           nodes {
             id
@@ -1379,8 +1527,8 @@ GQL;
     private function draftIdentifierDefinitionQuery(): string
     {
         return <<<'GQL'
-query DraftIdentifierDefinition {
-  metafieldDefinitions(first: 1, ownerType: PRODUCT, namespace: "cms", key: "draft_id") {
+query DraftIdentifierDefinition($key: String!) {
+  metafieldDefinitions(first: 1, ownerType: PRODUCT, namespace: "cms", key: $key) {
     nodes { id type { name } }
   }
 }

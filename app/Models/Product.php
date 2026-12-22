@@ -19,6 +19,7 @@ class Product extends Model
 {
     protected $fillable = [
         'import_id', 'shopify_id', 'shopify_created_at', 'handle', 'approved_handle', 'title', 'body_html', 'vendor', 'tags',
+        'additional_tags', 'engraved_options',
         'type', 'published',
         'product_category', 'google_product_category', 'status',
         'seo_title', 'seo_description', 'color_string', 'uvp_short_paragraph', 'approval_version',

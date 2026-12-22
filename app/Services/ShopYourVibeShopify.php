@@ -535,6 +535,7 @@ GQL, ['id' => $gid]);
         $product = $data['product'] ?? throw new RuntimeException('This product is no longer available in Shopify.');
         if (($product['id'] ?? null) === $gid && is_array($product['tags'] ?? null)) {
             app(StyleEditSelection::class)->discover($product['tags']);
+            app(EngravedOptionSelection::class)->discover($product['tags']);
         }
 
         return $product;

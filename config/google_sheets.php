@@ -3,6 +3,7 @@
 return [
     'style_edit_enabled' => filter_var(env('STSE_NEW_IN_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
     'style_edit_spreadsheet_id' => env('STSE_SPREADSHEET_ID', '1uJd1ohHPu3oJ51HlLnxy6agZrnikeB-qcXOedpgPVaY'),
+    'engraved_options_spreadsheet_id' => env('LR_ENGRAVED_SPREADSHEET_ID', env('STSE_SPREADSHEET_ID', '1uJd1ohHPu3oJ51HlLnxy6agZrnikeB-qcXOedpgPVaY')),
     'enabled' => filter_var(env('GOOGLE_SHEETS_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
     'spreadsheet_id' => env('GOOGLE_SHEETS_SPREADSHEET_ID', ''),
     'incoming_stock_tracker_enabled' => filter_var(env('GOOGLE_SHEETS_INCOMING_STOCK_TRACKER_ENABLED', false), FILTER_VALIDATE_BOOLEAN),

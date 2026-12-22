@@ -1381,6 +1381,12 @@ it('guards actual handle-resolved productUpdate and productSet requests', functi
         if (str_contains($query, 'NewInProductCreatedAt')) {
             return Http::response(['data' => ['product' => ['id' => $gid, 'createdAt' => $createdAt]]]);
         }
+        if (str_contains($query, 'UnlistedProductPublications')) {
+            return Http::response(['data' => ['product' => ['resourcePublicationsV2' => [
+                'nodes' => [],
+                'pageInfo' => ['hasNextPage' => false, 'endCursor' => null],
+            ]]]]);
+        }
         if (str_starts_with(trim($query), 'mutation')) {
             $field = str_contains($query, 'productSet(') ? 'productSet' : 'productUpdate';
             $input = $request['variables']['input'];
