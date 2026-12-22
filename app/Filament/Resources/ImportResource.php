@@ -94,6 +94,7 @@ class ImportResource extends Resource
                     }
 
                     try {
+                        app(\App\Services\StaleShopifyImportRecovery::class)->recoverAbandoned();
                         $import = $importer->createOrReuseCurrentImport($user->id);
                         ShopifySyncJob::dispatch($import->id);
                         $lastSync = Setting::getValue('shopify_last_sync_at');

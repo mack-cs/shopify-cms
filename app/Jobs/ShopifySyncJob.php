@@ -86,4 +86,12 @@ class ShopifySyncJob implements ShouldQueue
             throw $e;
         }
     }
+
+    public function failed(\Throwable $exception): void
+    {
+        $import = Import::query()->find($this->importId);
+        if ($import instanceof Import && $import->status === 'processing') {
+            $import->forceFill(['status' => 'failed'])->save();
+        }
+    }
 }

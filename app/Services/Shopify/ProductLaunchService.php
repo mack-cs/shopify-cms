@@ -4,9 +4,13 @@ namespace App\Services\Shopify;
 
 use App\Enums\PermissionEnum;
 use App\Jobs\LaunchProductsOnShopifyJob;
+use App\Jobs\ProcessSupplierReceiptJob;
+use App\Services\InventoryAccessService;
+use App\Services\Procurement\SupplierReceiptService;
 use App\Models\ChangeLog;
 use App\Models\InventoryAdjustmentRequest;
 use App\Models\InventoryAdjustmentRequestItem;
+use App\Models\ProcurementSupplierReceipt;
 use App\Models\Product;
 use App\Models\ProductLaunchItem;
 use App\Models\ProductLaunchRun;
@@ -26,6 +30,7 @@ final class ProductLaunchService
     public function __construct(
         private readonly ProductLaunchShopify $shopify,
         private readonly ShopifyInventoryAdjustmentService $inventory,
+        private readonly ShopifyProductVariantMapping $variantMapping,
     ) {}
 
     /** @param Collection<int, Product> $products @param array<int, string> $publicationIds */
@@ -139,6 +144,16 @@ final class ProductLaunchService
         $product->loadMissing('variants');
         $stack = $product->isStackProduct();
         $variant = $product->variants->count() === 1 ? $product->variants->first() : null;
+        if (! $stack && $variant instanceof Variant && $this->variantMapping->isIncomplete($variant)) {
+            try {
+                $variant = $this->variantMapping->refreshVariant($product, $variant);
+                $product->unsetRelation('variants');
+            } catch (\Throwable $exception) {
+                $this->block($item, $exception->getMessage(), $product, $variant, $stack);
+
+                return;
+            }
+        }
         $blocker = $this->blocker($product, $variant, $stack);
         if ($blocker !== null) {
             $this->block($item, $blocker, $product, $variant, $stack);
@@ -149,9 +164,32 @@ final class ProductLaunchService
         $remote = $this->shopify->read($product);
         $selected = array_values(array_filter((array) $run->publication_ids));
         $missingPublications = array_values(array_diff($selected, $remote['published_ids']));
+        $incorporatedReceipts = false;
+        if (! $stack && $variant instanceof Variant) {
+            $received = $this->receivedStockMissingFromShopify($variant);
+            if ($received !== null && $received['statuses'] === ['pending']) {
+                if ($remote['status'] === 'ACTIVE') {
+                    $this->block($item, $received['quantity'].' units have been received and are not in Shopify yet. Push the received stock to Shopify before launch.', $product, $variant, false, $remote['status']);
+
+                    return;
+                }
+                try {
+                    $this->incorporatePendingReceipts($run, $variant);
+                    $variant = $variant->fresh() ?? $variant;
+                    $incorporatedReceipts = true;
+                } catch (\Throwable $exception) {
+                    $this->block($item, $exception->getMessage(), $product, $variant, false, $remote['status']);
+
+                    return;
+                }
+            }
+        }
         $inventoryPlan = $stack
             ? ['action' => 'skip', 'current' => null, 'proposed' => null, 'warning' => 'Stacks are not inventory-tracked and no stock quantity was assigned.']
             : $this->inventoryPlan($variant, $item);
+        if ($incorporatedReceipts && ($inventoryPlan['action'] ?? null) === 'skip') {
+            $inventoryPlan['warning'] = 'Received stock was sent to Shopify through procurement, then the product was launched.';
+        }
 
         if ($inventoryPlan['action'] === 'block') {
             $this->block($item, (string) $inventoryPlan['detail'], $product, $variant, false, $remote['status'], $inventoryPlan);
@@ -302,6 +340,10 @@ final class ProductLaunchService
         if ($variant->inventory_tracked === true && trim((string) $variant->shopify_inventory_item_id) === '') {
             return 'The Shopify inventory item mapping is missing.';
         }
+        $received = $this->receivedStockMissingFromShopify($variant);
+        if ($received !== null && array_intersect($received['statuses'], ['processing', 'manual_review']) !== []) {
+            return $received['quantity'].' received units have an unfinished Shopify receipt. Reconcile that receipt before launch.';
+        }
         if ($this->pendingAdjustment($variant)) {
             return 'An unapproved inventory adjustment is still open, so launch will not write stock.';
         }
@@ -320,36 +362,24 @@ final class ProductLaunchService
                 'warning' => 'Inventory is not tracked, so no quantity was sent.',
             ];
         }
-        if ($variant->inventory_qty === null) {
-            return ['action' => 'block', 'current' => null, 'proposed' => null, 'detail' => 'No approved CMS inventory quantity is available.'];
-        }
 
         $live = $this->inventory->currentQuantities($variant);
-        $proposed = (int) $variant->inventory_qty;
         $snapshot = $variant->current_on_hand_quantity;
-        if ($item->inventory_written_at !== null || (int) $live['on_hand'] === $proposed) {
-            return ['action' => 'skip', 'current' => (int) $live['on_hand'], 'proposed' => $proposed];
-        }
         if ($snapshot === null || (int) $snapshot !== (int) $live['on_hand']) {
             return [
                 'action' => 'block',
                 'current' => (int) $live['on_hand'],
-                'proposed' => $proposed,
+                'proposed' => null,
                 'detail' => 'CMS inventory does not match Shopify. Resolve the discrepancy before launch.',
             ];
         }
-        if ((int) $live['committed'] > 0) {
-            return [
-                'action' => 'block',
-                'current' => (int) $live['on_hand'],
-                'proposed' => $proposed,
-                'detail' => 'Shopify stock already includes committed sales, so launch will not overwrite it.',
-            ];
-        }
 
-        // inventory_qty is AVAILABLE, never an approved absolute on-hand correction.
-        return ['action' => 'block', 'current' => (int) $live['on_hand'], 'proposed' => $proposed,
-            'detail' => 'Launch cannot use available stock as an on-hand target. Apply an approved inventory correction, refresh, then retry launch.'];
+        return [
+            'action' => 'skip',
+            'current' => (int) $live['on_hand'],
+            'proposed' => null,
+            'warning' => 'Launch does not change inventory. Stock is received through procurement.',
+        ];
     }
 
     /**
@@ -413,6 +443,72 @@ final class ProductLaunchService
         }
     }
 
+    /**
+     * Received procurement stock that has not been confirmed in Shopify.
+     *
+     * @return array{quantity:int,statuses:list<string>}|null
+     */
+    public function receivedStockMissingFromShopify(Variant $variant): ?array
+    {
+        $receipts = $this->receiptsMissingFromShopify($variant);
+        $quantity = (int) $receipts->sum('quantity_received');
+        if ($quantity < 1) {
+            return null;
+        }
+
+        return [
+            'quantity' => $quantity,
+            'statuses' => $receipts->pluck('status')->unique()->values()->all(),
+        ];
+    }
+
+    /** @return Collection<int, ProcurementSupplierReceipt> */
+    private function receiptsMissingFromShopify(Variant $variant): Collection
+    {
+        $sku = strtoupper(trim((string) $variant->sku));
+
+        return ProcurementSupplierReceipt::query()
+            ->whereIn('status', ['pending', 'processing', 'manual_review'])
+            ->whereHas('line', function ($query) use ($variant, $sku): void {
+                $query->where('variant_id', $variant->id);
+                if ($sku !== '') {
+                    $query->orWhere(function ($query) use ($sku): void {
+                        $query->whereNull('variant_id')
+                            ->whereRaw('UPPER(TRIM(sku)) = ?', [$sku]);
+                    });
+                }
+            })
+            ->orderBy('id')
+            ->get();
+    }
+
+    private function incorporatePendingReceipts(ProductLaunchRun $run, Variant $variant): void
+    {
+        $receipts = $this->receiptsMissingFromShopify($variant)->where('status', 'pending');
+        $service = app(SupplierReceiptService::class);
+        foreach ($receipts as $receipt) {
+            $actorId = $this->receiptPushActor($run, $receipt);
+            $service->authorizePush($receipt, $actorId, dispatch: false);
+            app()->call([new ProcessSupplierReceiptJob($receipt->id), 'handle']);
+            $receipt->refresh();
+            if ($receipt->status !== 'succeeded') {
+                throw new \RuntimeException($receipt->error ?: 'Received stock was not confirmed in Shopify.');
+            }
+        }
+    }
+
+    private function receiptPushActor(ProductLaunchRun $run, ProcurementSupplierReceipt $receipt): int
+    {
+        $access = app(InventoryAccessService::class);
+        foreach ([(int) $run->user_id, (int) $receipt->created_by] as $actorId) {
+            if ($actorId > 0 && $access->canUpdateInventory(User::query()->find($actorId))) {
+                return $actorId;
+            }
+        }
+
+        throw new \RuntimeException('Inventory permission is required to send received stock to Shopify during launch.');
+    }
+
     private function pendingAdjustment(Variant $variant): bool
     {
         return InventoryAdjustmentRequestItem::query()
@@ -438,7 +534,7 @@ final class ProductLaunchService
             'proposed_status' => 'active',
             'inventory_tracking' => $stack ? 'untracked' : ($variant?->inventory_tracked === true ? 'tracked' : ($variant?->inventory_tracked === false ? 'untracked' : 'unknown')),
             'current_inventory' => $inventoryPlan['current'] ?? $variant?->current_on_hand_quantity,
-            'proposed_inventory' => $inventoryPlan['proposed'] ?? ($stack ? null : $variant?->inventory_qty),
+            'proposed_inventory' => $inventoryPlan['proposed'] ?? null,
             'detail' => $detail,
         ])->save();
     }

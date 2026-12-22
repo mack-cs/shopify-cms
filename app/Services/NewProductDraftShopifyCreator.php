@@ -1203,6 +1203,7 @@ GQL, ['id' => $productId, 'input' => $input], $beforeRequest);
         });
 
         $draft->shopify_creation_key = $key;
+        $draft->syncOriginalAttribute('shopify_creation_key');
 
         return $key;
     }

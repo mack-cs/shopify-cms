@@ -17,6 +17,7 @@ class NewProductDraftObserver
         'approval_version',
         'handle',
         'shopify_id',
+        'shopify_creation_key',
         'lifestyle_image_position',
     ];
 

@@ -3,6 +3,9 @@
 use App\Contracts\ShopifyGraphqlGateway;
 use App\Models\Approval;
 use App\Models\Import;
+use App\Models\ProcurementSupplierOrder;
+use App\Models\ProcurementSupplierOrderLine;
+use App\Models\ProcurementSupplierReceipt;
 use App\Models\Product;
 use App\Models\ProductLaunchItem;
 use App\Models\ProductLaunchRun;
@@ -12,6 +15,8 @@ use App\Services\Shopify\ProductLaunchService;
 use App\Services\Shopify\ShopifyInventoryAdjustmentService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
 use Spatie\Permission\Models\Permission;
 
 uses(RefreshDatabase::class);
@@ -144,15 +149,82 @@ function launchActor(): User
     return $user;
 }
 
-it('does not convert available stock into an implicit on-hand correction', function () {
-    $product = launchProduct('draft', tracked: true, onHand: 10, quantity: 7);
+it('sends pending received stock to Shopify while launching a product that is not live yet', function (): void {
+    $product = launchProduct('draft', tracked: true, onHand: 0, quantity: 50, handle: 'received-pending');
+    approveLaunchProduct($product);
+    $variant = $product->variants()->first();
+    launchReceipt($variant, 12, 'pending');
+    $writes = 0;
+    $activated = false;
+    $received = 0;
+    bindLaunchClients($writes, $activated, liveOnHand: 0, received: $received);
+    bindLaunchReceiptRefresh($product, $received);
+    Permission::findOrCreate('inventory.update', 'web');
+    $actor = launchActor();
+    $actor->givePermissionTo('inventory.update');
+
+    $run = app(ProductLaunchService::class)->queue(collect([$product]), ['gid://shopify/Publication/1'], $actor->id);
+
+    expect($writes)->toBe(0)
+        ->and($received)->toBe(12)
+        ->and($activated)->toBeTrue()
+        ->and($run->items()->first()->outcome)->toBe(ProductLaunchItem::OUTCOME_LAUNCHED)
+        ->and($run->items()->first()->current_inventory)->toBe(12)
+        ->and($run->items()->first()->detail)->toContain('Received stock was sent to Shopify')
+        ->and(ProcurementSupplierReceipt::query()->value('status'))->toBe('succeeded')
+        ->and($variant->fresh()->current_on_hand_quantity)->toBe(12)
+        ->and($product->fresh()->status)->toBe('active');
+});
+
+it('blocks launch when a received Shopify receipt is unfinished', function (string $status): void {
+    $product = launchProduct('draft', tracked: true, onHand: 0, quantity: 50, handle: 'received-'.$status);
+    approveLaunchProduct($product);
+    launchReceipt($product->variants()->first(), 12, $status);
+    $writes = 0;
+    $activated = false;
+    bindLaunchClients($writes, $activated, liveOnHand: 0);
+
+    $run = app(ProductLaunchService::class)->queue(collect([$product]), ['gid://shopify/Publication/1'], launchActor()->id);
+
+    expect($writes)->toBe(0)
+        ->and($activated)->toBeFalse()
+        ->and($run->items()->first()->outcome)->toBe(ProductLaunchItem::OUTCOME_BLOCKED)
+        ->and($run->items()->first()->detail)->toContain('unfinished Shopify receipt')
+        ->and($product->fresh()->status)->toBe('draft');
+})->with(['processing', 'manual_review']);
+
+it('launches after received stock is confirmed in Shopify', function (): void {
+    $product = launchProduct('draft', tracked: true, onHand: 12, quantity: 50, handle: 'received-confirmed');
+    approveLaunchProduct($product);
+    launchReceipt($product->variants()->first(), 12, 'succeeded');
+    $writes = 0;
+    $activated = false;
+    bindLaunchClients($writes, $activated, liveOnHand: 12);
+
+    $run = app(ProductLaunchService::class)->queue(collect([$product]), ['gid://shopify/Publication/1'], launchActor()->id);
+
+    expect($writes)->toBe(0)
+        ->and($activated)->toBeTrue()
+        ->and($run->items()->first()->outcome)->toBe(ProductLaunchItem::OUTCOME_LAUNCHED)
+        ->and($run->items()->first()->current_inventory)->toBe(12)
+        ->and($run->items()->first()->proposed_inventory)->toBeNull()
+        ->and($product->fresh()->status)->toBe('active');
+});
+
+it('does not use the CMS available quantity as launch stock', function () {
+    $product = launchProduct('draft', tracked: true, onHand: 0, quantity: 50);
     approveLaunchProduct($product);
     $writes = 0;
     $activated = false;
-    bindLaunchClients($writes, $activated, liveOnHand: 10);
+    bindLaunchClients($writes, $activated, liveOnHand: 0);
     $run = app(ProductLaunchService::class)->queue(collect([$product]), ['gid://shopify/Publication/1'], launchActor()->id);
-    expect($writes)->toBe(0)->and($activated)->toBeFalse()
-        ->and($run->items()->first()->outcome)->toBe(ProductLaunchItem::OUTCOME_BLOCKED);
+    expect($writes)->toBe(0)
+        ->and($activated)->toBeTrue()
+        ->and($run->items()->first()->outcome)->toBe(ProductLaunchItem::OUTCOME_LAUNCHED)
+        ->and($run->items()->first()->proposed_inventory)->toBeNull()
+        ->and($run->items()->first()->current_inventory)->toBe(0)
+        ->and($run->items()->first()->detail)->toContain('procurement')
+        ->and($product->fresh()->status)->toBe('active');
 });
 
 it('publishes one launch to every selected sales channel', function (): void {
@@ -221,6 +293,31 @@ function launchProduct(
     return $product->fresh() ?? $product;
 }
 
+function launchReceipt(Variant $variant, int $quantity, string $status): void
+{
+    $order = ProcurementSupplierOrder::query()->create([
+        'uuid' => (string) Str::uuid(),
+        'order_number' => 'LA-'.$variant->id.'-'.$status,
+        'source' => 'cms',
+    ]);
+    $line = ProcurementSupplierOrderLine::query()->create([
+        'supplier_order_id' => $order->id,
+        'variant_id' => $variant->id,
+        'sku' => strtoupper((string) $variant->sku),
+        'quantity_ordered' => $quantity,
+        'status' => 'open',
+        'source' => 'cms',
+    ]);
+    ProcurementSupplierReceipt::query()->create([
+        'uuid' => (string) Str::uuid(),
+        'supplier_order_line_id' => $line->id,
+        'quantity_received' => $quantity,
+        'idempotency_key' => (string) Str::uuid(),
+        'shopify_reference_uri' => 'logistics://shopify-editor/procurement-receipt/'.Str::uuid(),
+        'status' => $status,
+    ]);
+}
+
 function approveLaunchProduct(Product $product): void
 {
     foreach ([User::factory()->create(), User::factory()->create()] as $user) {
@@ -232,12 +329,13 @@ function approveLaunchProduct(Product $product): void
     }
 }
 
-function bindLaunchClients(int &$writes, bool &$activated, int $liveOnHand = 0, bool $publicationConfirmed = true, ?array &$published = null): void
+function bindLaunchClients(int &$writes, bool &$activated, int $liveOnHand = 0, bool $publicationConfirmed = true, ?array &$published = null, ?int &$received = null): void
 {
+    $received ??= 0;
     $inventory = Mockery::mock(ShopifyInventoryAdjustmentService::class);
     $inventory->shouldReceive('currentQuantities')->zeroOrMoreTimes()->andReturnUsing(
-        function () use (&$writes, $liveOnHand): array {
-            $onHand = $writes > 0 ? 5 : $liveOnHand;
+        function () use (&$writes, &$received, $liveOnHand): array {
+            $onHand = $writes > 0 ? 5 : $liveOnHand + $received;
 
             return ['location_id' => 'gid://shopify/Location/1', 'available' => $onHand, 'on_hand' => $onHand, 'committed' => 0];
         }
@@ -247,6 +345,12 @@ function bindLaunchClients(int &$writes, bool &$activated, int $liveOnHand = 0, 
 
         return ['createdAt' => now()->toIso8601String()];
     });
+    $inventory->shouldReceive('resolveLocationId')->zeroOrMoreTimes()->andReturn('gid://shopify/Location/1');
+    $inventory->shouldReceive('increaseAvailable')->zeroOrMoreTimes()->andReturnUsing(
+        function ($variant, int $quantity) use (&$received): void {
+            $received += $quantity;
+        }
+    );
     $gateway = Mockery::mock(ShopifyGraphqlGateway::class);
     $gateway->shouldReceive('graphql')->zeroOrMoreTimes()->andReturnUsing(
         function (string $query, array $variables = []) use (&$activated, $publicationConfirmed, &$published): array {
@@ -288,4 +392,50 @@ function bindLaunchClients(int &$writes, bool &$activated, int $liveOnHand = 0, 
     );
     app()->instance(ShopifyInventoryAdjustmentService::class, $inventory);
     app()->instance(ShopifyGraphqlGateway::class, $gateway);
+}
+
+function bindLaunchReceiptRefresh(Product $product, int &$received): void
+{
+    config([
+        'services.shopify.shop' => 'test-shop.myshopify.com',
+        'services.shopify.admin_access_token' => 'test-token',
+        'services.shopify.api_version' => '2026-01',
+        'services.shopify.inventory_location_id' => 'gid://shopify/Location/1',
+        'google_sheets.enabled' => false,
+        'google_sheets.incoming_stock_tracker_enabled' => false,
+    ]);
+    $variant = $product->variants()->first();
+    Http::fake(function ($request) use ($product, $variant, &$received) {
+        $query = (string) ($request->data()['query'] ?? '');
+        if (! str_contains($query, 'query ProductInventoryById')) {
+            throw new RuntimeException('Unexpected Shopify refresh query.');
+        }
+
+        return Http::response(['data' => ['product' => [
+            'id' => $product->shopify_id,
+            'status' => 'DRAFT',
+            'createdAt' => '2026-01-01T00:00:00Z',
+            'variants' => ['nodes' => [[
+                'id' => $variant->shopify_id,
+                'sku' => $variant->sku,
+                'availableForSale' => true,
+                'price' => '100.00',
+                'compareAtPrice' => null,
+                'inventoryQuantity' => $received,
+                'inventoryPolicy' => 'deny',
+                'inventoryItem' => [
+                    'id' => $variant->shopify_inventory_item_id,
+                    'tracked' => true,
+                    'inventoryLevels' => ['nodes' => [[
+                        'location' => ['id' => 'gid://shopify/Location/1'],
+                        'quantities' => [
+                            ['name' => 'available', 'quantity' => $received],
+                            ['name' => 'committed', 'quantity' => 0],
+                            ['name' => 'on_hand', 'quantity' => $received],
+                        ],
+                    ]]],
+                ],
+            ]]],
+        ]]]);
+    });
 }

@@ -776,6 +776,9 @@ Artisan::command('shopify:inventory-health {--live-audit : Include the existing 
 Schedule::call(fn () => app(ManualStockTransactionService::class)->recoverStaleTransactions())
     ->everyMinute()->name('manual-stock-resume-stale')->withoutOverlapping();
 
+Schedule::call(fn () => app(\App\Services\StaleShopifyImportRecovery::class)->recoverAbandoned())
+    ->everyFiveMinutes()->name('shopify-recover-stale-imports')->withoutOverlapping();
+
 Schedule::command('shopify:inventory-health')->everyMinute()->runInBackground()->withoutOverlapping(10)->onOneServer()
     ->appendOutputTo(storage_path('logs/inventory-pipeline-monitor.log'))
     ->when(fn () => config('inventory_monitor.enabled'))->name('inventory-pipeline-health');

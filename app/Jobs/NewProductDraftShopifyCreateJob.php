@@ -9,7 +9,9 @@ use App\Services\AsyncJobStateService;
 use App\Services\AwsSecretService;
 use App\Services\NewProductDraftProductSync;
 use App\Services\NewProductDraftShopifyCreator;
+use App\Services\Shopify\ShopifyProductVariantMapping;
 use App\Services\ShopifyApiImporter;
+use App\Services\StaleShopifyImportRecovery;
 use App\Jobs\ShopifySyncJob;
 use Filament\Notifications\Notification;
 use Illuminate\Bus\Queueable;
@@ -38,7 +40,9 @@ class NewProductDraftShopifyCreateJob implements ShouldQueue
     public function handle(
         NewProductDraftShopifyCreator $creator,
         ShopifyApiImporter $importer,
-        NewProductDraftProductSync $draftProductSync
+        NewProductDraftProductSync $draftProductSync,
+        ShopifyProductVariantMapping $variantMapping,
+        StaleShopifyImportRecovery $staleImports,
     ): void
     {
         try {
@@ -77,11 +81,11 @@ class NewProductDraftShopifyCreateJob implements ShouldQueue
             ];
 
             if ($result['created'] > 0) {
-                $localSyncSummary = $draftProductSync->syncApprovedDrafts(
-                    NewProductDraft::query()
-                        ->whereIn('id', $this->draftIds)
-                        ->get()
-                );
+                $createdDrafts = NewProductDraft::query()
+                    ->whereIn('id', $this->draftIds)
+                    ->get();
+                $localSyncSummary = $draftProductSync->syncApprovedDrafts($createdDrafts);
+                $variantMapping->refreshCreatedProducts($createdDrafts);
             }
 
             $parts = [];
@@ -124,8 +128,9 @@ class NewProductDraftShopifyCreateJob implements ShouldQueue
             $syncQueued = false;
             if ($result['created'] > 0) {
                 $hasCredentials = config('services.shopify.shop') && app(AwsSecretService::class)->hasShopifyToken();
+                $staleImports->recoverAbandoned();
                 $current = Import::where('is_current', true)->first();
-                $syncAlreadyRunning = $current && $current->status === 'processing';
+                $syncAlreadyRunning = $current && $current->status === 'processing' && $staleImports->syncJobIsActive($current);
 
                 if ($hasCredentials && !$syncAlreadyRunning) {
                     $import = $importer->createOrReuseCurrentImport($this->userId);

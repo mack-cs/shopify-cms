@@ -2313,7 +2313,7 @@ class ProductResource extends Resource
                     ->visible(fn (): bool => (bool) config('product_launch.enabled', true)
                         && (Auth::user()?->can(\App\Enums\PermissionEnum::ShopifyPushProducts->value) ?? false))
                     ->modalHeading('Launch products on Shopify')
-                    ->modalDescription('Approval does not publish a product. Launch sets ACTIVE status and the sales channels you select, and it applies approved inventory only when Shopify stock still matches the CMS.')
+                    ->modalDescription('Approval does not publish a product. Launch sets ACTIVE status and the sales channels you select. For products that are not launched yet, launch sends received stock to Shopify through procurement, then publishes. It does not use the draft quantity.')
                     ->modalWidth('6xl')
                     ->modalSubmitAction(fn () => self::launchPublicationOptions() === [] ? false : null)
                     ->form(function ($livewire): array {
@@ -3298,16 +3298,32 @@ class ProductResource extends Resource
                 $validation = 'Blocked: product errors';
             } elseif (! $variant instanceof Variant || trim((string) $variant->sku) === '') {
                 $validation = 'Blocked: SKU mapping';
-            } elseif (! $stack && $variant->inventory_tracked === true && $variant->inventory_qty === null) {
-                $validation = 'Blocked: no approved inventory';
+            }
+            $received = (! $stack && $variant instanceof Variant)
+                ? app(\App\Services\Shopify\ProductLaunchService::class)->receivedStockMissingFromShopify($variant)
+                : null;
+            $pendingOnly = $received !== null && $received['statuses'] === ['pending'];
+            $canIncorporate = $pendingOnly && strtolower((string) $product->status) !== 'active';
+            if ($validation === 'Ready' && $received !== null && ! $canIncorporate) {
+                $validation = $pendingOnly
+                    ? 'Blocked: received stock not in Shopify'
+                    : 'Blocked: receipt needs reconciliation';
+            }
+            $currentInventory = $stack ? '—' : ($variant?->current_on_hand_quantity === null ? '—' : (string) (int) $variant->current_on_hand_quantity);
+            if ($received !== null) {
+                $currentInventory .= '<br><span style="color:#6b7280;">'.e((string) $received['quantity']).' received, not in Shopify</span>';
+            }
+            $proposedInventory = $stack ? 'Not assigned' : 'Not changed';
+            if ($canIncorporate) {
+                $proposedInventory = (string) ((int) ($variant?->current_on_hand_quantity ?? 0) + $received['quantity']);
             }
             $rows .= '<tr>'
                 .'<td>'.e((string) $product->title).'<br><span style="color:#6b7280;">'.e((string) ($variant?->sku ?: 'No SKU')).'</span></td>'
                 .'<td>'.e((string) ($product->status ?: 'unknown')).'</td>'
                 .'<td>active</td>'
                 .'<td>'.($stack ? 'Untracked' : ($variant?->inventory_tracked === true ? 'Tracked' : 'Untracked')).'</td>'
-                .'<td>'.e($stack ? '—' : (string) ($variant?->current_on_hand_quantity ?? $variant?->inventory_qty ?? '—')).'</td>'
-                .'<td>'.e($stack ? 'Not assigned' : (string) ($variant?->inventory_qty ?? '—')).'</td>'
+                .'<td>'.$currentInventory.'</td>'
+                .'<td>'.e($proposedInventory).'</td>'
                 .'<td>'.e($validation).'</td>'
                 .'</tr>';
         }
@@ -3325,7 +3341,7 @@ class ProductResource extends Resource
             .'<th style="text-align:left;padding:6px;">Proposed inventory</th>'
             .'<th style="text-align:left;padding:6px;">Validation</th>'
             .'</tr></thead><tbody>'.$rows.'</tbody></table>'
-            .'<p style="margin-top:8px;color:#6b7280;">Every sales channel is selected below. Launch publishes each product to all of them. Shopify inventory is compared again before any stock is written. Blocked products are skipped and the others continue.</p></div>';
+            .'<p style="margin-top:8px;color:#6b7280;">Every sales channel is selected below. Launch publishes each product to all of them. For products that are not launched yet, received stock that is still waiting is sent to Shopify through procurement first. Draft quantities are not used. Blocked products are skipped and the others continue.</p></div>';
     }
 
     /** @return array<string, string> */
