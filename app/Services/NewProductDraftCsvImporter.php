@@ -36,6 +36,7 @@ final class NewProductDraftCsvImporter
      *   failed_skus:array<int,string>,
      *   resolved_product_references:int,
      *   unresolved_product_references:int,
+     *   import_issues:array<int,string>,
      *   protected_conflict_count:int,
      *   protected_conflicts:array<int,string>,
      *   invalid_seo_count:int,
@@ -194,6 +195,7 @@ final class NewProductDraftCsvImporter
         $failedSkus = [];
         $resolvedProductReferences = 0;
         $unresolvedProductReferences = 0;
+        $importIssues = [];
         $protectedConflicts = [];
         $invalidSeoCount = 0;
         $invalidSeoRows = [];
@@ -235,6 +237,7 @@ final class NewProductDraftCsvImporter
             &$failedSkus,
             &$resolvedProductReferences,
             &$unresolvedProductReferences,
+            &$importIssues,
             &$protectedConflicts,
             &$invalidSeoCount,
             &$invalidSeoRows,
@@ -314,12 +317,15 @@ final class NewProductDraftCsvImporter
                     if ($matches->count() > 1) {
                         $skippedDuplicateSku++;
                         $this->recordFailedSku($failedSkus, $sku);
+                        $importIssues[] = $this->importRowLabel($total + 1, $sku, $handle, null).': this SKU matches more than one draft, so the row was not imported.';
                     } elseif ($sku === '' || $uvp === '' || ! $draft || ($handle !== '' && strcasecmp($handle, (string) $draft->handle) !== 0)) {
                         $skippedReferenceValidation++;
                         $this->recordFailedSku($failedSkus, $sku);
+                        $importIssues[] = $this->importRowLabel($total + 1, $sku, $handle, null).': '.$this->uvpImportFailureReason($sku, $uvp, $draft, $handle).' The row was not imported.';
                     } elseif ($draft->isPendingApproval()) {
                         $skippedPendingApproval++;
                         $pendingApprovalHandles[] = $draft->handle ?: $sku;
+                        $importIssues[] = $this->importRowLabel($total + 1, $sku, $draft->handle, $draft->title).': approval is still pending, so the row was not imported. Withdraw approval first if you still want to update it.';
                     } else {
                         if (isset($data['lifestyle_image_position'])) {
                             $this->ensureLifestylePositionEditUnlocked($draft, $total + 1);
@@ -417,6 +423,7 @@ final class NewProductDraftCsvImporter
 
                 if (! $sku && ! $draft) {
                     $skippedMissingHandle++;
+                    $importIssues[] = $this->importRowLabel($total + 1, $sku, $handle, $data['title'] ?? null).': the row has no SKU and no matching draft, so it was not imported.';
 
                     continue;
                 }
@@ -425,6 +432,7 @@ final class NewProductDraftCsvImporter
                     $skippedPendingApproval++;
                     $pendingApprovalHandles[] = trim((string) ($draft->handle ?: $draft->title ?: $draft->shopify_id ?: 'Draft #'.$draft->id));
                     $this->recordFailedSku($failedSkus, is_string($sku) ? $sku : null);
+                    $importIssues[] = $this->importRowLabel($total + 1, $sku ?: $draft->sku, $draft->handle, $draft->title).': approval is still pending, so the row was not imported. Withdraw approval first if you still want to update it.';
 
                     continue;
                 }
@@ -438,28 +446,36 @@ final class NewProductDraftCsvImporter
                 }
 
                 if (array_key_exists('complementary_products', $data) || array_key_exists('complementary_product_skus', $data)) {
-                    [$data['complementary_products'], $resolvedCount, $unresolvedCount] = $this->normalizeProductReferenceField(
+                    [$data['complementary_products'], $resolvedCount, $unresolved] = $this->normalizeProductReferenceField(
                         $data['complementary_products'] ?? null,
                         $data['complementary_product_skus'] ?? null
                     );
                     $resolvedProductReferences += $resolvedCount;
-                    $unresolvedProductReferences += $unresolvedCount;
+                    $unresolvedProductReferences += count($unresolved);
+                    foreach ($unresolved as $issue) {
+                        $importIssues[] = $this->importRowLabel($total + 1, $sku, $handle, $data['title'] ?? null).': complementary product "'.$issue['token'].'" '.$issue['reason'].'. The row was saved, and that link was kept as entered.';
+                    }
                 }
                 unset($data['complementary_product_skus']);
 
                 if (array_key_exists('associated_products', $data) || array_key_exists('associated_product_skus', $data)) {
-                    [$data['bundle_product_ids'], $resolvedCount, $unresolvedCount] = $this->normalizeAssociatedProductField(
+                    [$data['bundle_product_ids'], $resolvedCount, $unresolved] = $this->normalizeAssociatedProductField(
                         $data['associated_products'] ?? null,
                         $data['associated_product_skus'] ?? null
                     );
                     $resolvedProductReferences += $resolvedCount;
-                    $unresolvedProductReferences += $unresolvedCount;
+                    $unresolvedProductReferences += count($unresolved);
+                    foreach ($unresolved as $issue) {
+                        $importIssues[] = $this->importRowLabel($total + 1, $sku, $handle, $data['title'] ?? null).': associated product "'.$issue['token'].'" '.$issue['reason'].'. The row was saved, and that associated product was left out.';
+                    }
                 }
                 unset($data['associated_products'], $data['associated_product_skus']);
 
-                if ($this->failsProductReferenceRules($data)) {
+                $referenceFailure = $this->productReferenceRuleFailure($data);
+                if ($referenceFailure !== null) {
                     $skippedReferenceValidation++;
                     $this->recordFailedSku($failedSkus, is_string($sku) ? $sku : null);
+                    $importIssues[] = $this->importRowLabel($total + 1, $sku, $handle, $data['title'] ?? null).': '.$referenceFailure.'. The row was not imported.';
 
                     continue;
                 }
@@ -487,6 +503,7 @@ final class NewProductDraftCsvImporter
                     if ($draftQuery->exists() || $variantQuery->exists()) {
                         $skippedDuplicateSku++;
                         $this->recordFailedSku($failedSkus, is_string($sku) ? $sku : null);
+                        $importIssues[] = $this->importRowLabel($total + 1, $sku, $handle, $data['title'] ?? null).': this SKU already belongs to another draft or product, so the row was not imported.';
 
                         continue;
                     }
@@ -699,6 +716,14 @@ final class NewProductDraftCsvImporter
             'failed_skus' => array_values(array_unique($failedSkus)),
             'resolved_product_references' => $resolvedProductReferences,
             'unresolved_product_references' => $unresolvedProductReferences,
+            'import_issues' => array_values(array_unique(array_merge(
+                $importIssues,
+                array_map(
+                    static fn (string $conflict): string => $conflict.'. The handle was not changed.',
+                    array_values(array_unique($protectedConflicts)),
+                ),
+                $seoCorrections,
+            ))),
             'protected_conflict_count' => count($protectedConflicts),
             'protected_conflicts' => array_values(array_unique($protectedConflicts)),
             'invalid_seo_count' => $invalidSeoCount,
@@ -1223,19 +1248,19 @@ final class NewProductDraftCsvImporter
     }
 
     /**
-     * @return array{0:?string,1:int,2:int}
+     * @return array{0:?string,1:int,2:array<int, array{token:string,reason:string}>}
      */
     private function normalizeProductReferenceField(?string $value, ?string $skuValue = null): array
     {
         $tokens = $this->parseProductReferenceTokens($value);
         $skuTokens = $this->parseProductReferenceTokens($skuValue);
         if ($tokens === [] && $skuTokens === []) {
-            return [null, 0, 0];
+            return [null, 0, []];
         }
 
         $normalizedTokens = [];
         $resolvedCount = 0;
-        $unresolvedCount = 0;
+        $unresolved = [];
 
         foreach ($tokens as $token) {
             $resolved = $this->resolveProductReferenceToken($token);
@@ -1249,7 +1274,7 @@ final class NewProductDraftCsvImporter
             }
 
             $normalizedTokens[] = trim($token);
-            $unresolvedCount++;
+            $unresolved[] = ['token' => trim($token), 'reason' => $this->unresolvedReferenceReason($token)];
         }
 
         foreach ($skuTokens as $token) {
@@ -1264,7 +1289,7 @@ final class NewProductDraftCsvImporter
             }
 
             $normalizedTokens[] = trim($token);
-            $unresolvedCount++;
+            $unresolved[] = ['token' => trim($token), 'reason' => $this->unresolvedReferenceReason($token)];
         }
 
         $normalizedTokens = array_values(array_unique(array_filter($normalizedTokens)));
@@ -1272,7 +1297,7 @@ final class NewProductDraftCsvImporter
         return [
             $normalizedTokens === [] ? null : implode('; ', $normalizedTokens),
             $resolvedCount,
-            $unresolvedCount,
+            $unresolved,
         ];
     }
 
@@ -1366,19 +1391,19 @@ final class NewProductDraftCsvImporter
     }
 
     /**
-     * @return array{0:?array<int, int>,1:int,2:int}
+     * @return array{0:?array<int, int>,1:int,2:array<int, array{token:string,reason:string}>}
      */
     private function normalizeAssociatedProductField(?string $value, ?string $skuValue = null): array
     {
         $tokens = $this->parseProductReferenceTokens($value);
         $skuTokens = $this->parseProductReferenceTokens($skuValue);
         if ($tokens === [] && $skuTokens === []) {
-            return [null, 0, 0];
+            return [null, 0, []];
         }
 
         $productIds = [];
         $resolvedCount = 0;
-        $unresolvedCount = 0;
+        $unresolved = [];
 
         foreach ($tokens as $token) {
             $productId = $this->resolveAssociatedProductToken($token);
@@ -1389,7 +1414,7 @@ final class NewProductDraftCsvImporter
                 continue;
             }
 
-            $unresolvedCount++;
+            $unresolved[] = ['token' => trim($token), 'reason' => $this->unresolvedReferenceReason($token)];
         }
 
         foreach ($skuTokens as $token) {
@@ -1401,7 +1426,7 @@ final class NewProductDraftCsvImporter
                 continue;
             }
 
-            $unresolvedCount++;
+            $unresolved[] = ['token' => trim($token), 'reason' => $this->unresolvedReferenceReason($token)];
         }
 
         $productIds = array_values(array_unique(array_filter(
@@ -1409,7 +1434,7 @@ final class NewProductDraftCsvImporter
             static fn (int $id): bool => $id > 0
         )));
 
-        return [$productIds === [] ? null : $productIds, $resolvedCount, $unresolvedCount];
+        return [$productIds === [] ? null : $productIds, $resolvedCount, $unresolved];
     }
 
     private function resolveAssociatedProductSku(string $sku): ?int
@@ -1622,17 +1647,132 @@ final class NewProductDraftCsvImporter
      */
     private function failsProductReferenceRules(array $data): bool
     {
-        foreach (['complementary_products'] as $field) {
-            if (! empty($this->invalidProductReferenceStatuses($data[$field] ?? null))) {
-                return true;
-            }
+        return $this->productReferenceRuleFailure($data) !== null;
+    }
+
+    private function productReferenceRuleFailure(array $data): ?string
+    {
+        $invalid = $this->invalidProductReferenceStatuses($data['complementary_products'] ?? null);
+        if ($invalid !== []) {
+            return 'complementary product '.implode(', ', $invalid).' is not active or draft';
         }
 
         if (! $this->complementaryMinimumEnabled()) {
-            return false;
+            return null;
         }
 
-        return count($this->parseProductReferenceTokens($data['complementary_products'] ?? null)) < $this->complementaryMinimumCount();
+        $count = count($this->parseProductReferenceTokens($data['complementary_products'] ?? null));
+        $minimum = $this->complementaryMinimumCount();
+        if ($count < $minimum) {
+            return "only {$count} complementary product(s) were linked; {$minimum} are required";
+        }
+
+        return null;
+    }
+
+    private function unresolvedReferenceReason(string $token): string
+    {
+        $normalized = $this->normalizeReferenceToken($token);
+        if ($normalized !== '' && $this->referenceSkuIsAmbiguous($normalized)) {
+            return 'matches more than one product';
+        }
+
+        return 'could not be matched to a product, draft, or SKU';
+    }
+
+    private function referenceSkuIsAmbiguous(string $normalizedSku): bool
+    {
+        $references = [];
+        $variants = Variant::query()
+            ->with('product:id,shopify_id,handle')
+            ->whereRaw('LOWER(TRIM(sku)) = ?', [$normalizedSku])
+            ->get();
+        foreach ($variants as $variant) {
+            $reference = trim((string) ($variant->product?->shopify_id ?? ''))
+                ?: trim((string) ($variant->product?->handle ?? ''));
+            if ($reference !== '') {
+                $references[$reference] = true;
+            }
+        }
+        $drafts = NewProductDraft::query()
+            ->whereRaw('LOWER(TRIM(sku)) = ?', [$normalizedSku])
+            ->get(['shopify_id', 'handle']);
+        foreach ($drafts as $draft) {
+            $reference = trim((string) ($draft->shopify_id ?? ''))
+                ?: trim((string) ($draft->handle ?? ''));
+            if ($reference !== '') {
+                $references[$reference] = true;
+            }
+        }
+
+        return count($references) > 1;
+    }
+
+    private function importRowLabel(int $rowNumber, mixed $sku, mixed $handle, mixed $title): string
+    {
+        $name = trim((string) ($sku ?: $handle ?: $title ?: ''));
+
+        return $name === '' ? "Row {$rowNumber}" : "Row {$rowNumber} ({$name})";
+    }
+
+    private function uvpImportFailureReason(string $sku, string $uvp, mixed $draft, string $handle): string
+    {
+        if ($sku === '') {
+            return 'the SKU is missing.';
+        }
+        if ($uvp === '') {
+            return 'the UVP text is missing.';
+        }
+        if (! $draft) {
+            return 'no draft matches this SKU.';
+        }
+        if ($handle !== '' && strcasecmp($handle, (string) $draft->handle) !== 0) {
+            return 'the handle does not match the draft for this SKU.';
+        }
+
+        return 'the row could not be matched.';
+    }
+
+    /**
+     * @param  array<string, mixed>  $result
+     * @return array{title:string,body:string,status:string,persistent:bool}
+     */
+    public static function resultNotification(array $result): array
+    {
+        $issues = array_values(array_filter(
+            $result['import_issues'] ?? [],
+            static fn (mixed $issue): bool => is_string($issue) && trim($issue) !== '',
+        ));
+        $skipped = (int) ($result['skipped_missing_handle'] ?? 0)
+            + (int) ($result['skipped_duplicate_sku'] ?? 0)
+            + (int) ($result['skipped_reference_validation'] ?? 0)
+            + (int) ($result['skipped_pending_approval'] ?? 0);
+        $lines = [
+            'Imported '.((int) ($result['created'] ?? 0) + (int) ($result['updated'] ?? 0)).' of '.(int) ($result['total'] ?? 0).' rows: '
+            .(int) ($result['created'] ?? 0).' created, '.(int) ($result['updated'] ?? 0).' updated'
+            .($skipped > 0 ? ", {$skipped} skipped" : '').'.',
+        ];
+        if ($issues === []) {
+            $lines[] = 'No rows failed.';
+        } else {
+            $lines[] = count($issues).' item(s) need attention:';
+            foreach (array_slice($issues, 0, 8) as $issue) {
+                $lines[] = $issue;
+            }
+            if (count($issues) > 8) {
+                $lines[] = 'And '.(count($issues) - 8).' more.';
+            }
+        }
+        if ((int) ($result['resolved_product_references'] ?? 0) > 0) {
+            $lines[] = (int) $result['resolved_product_references'].' product links were matched.';
+        }
+
+        return [
+            'title' => $issues === [] ? 'Import complete' : 'Import finished with problems',
+            'body' => implode("\n", $lines),
+            'status' => $issues === [] ? 'success' : 'warning',
+            'persistent' => $issues !== [],
+        ];
     }
 
     /**

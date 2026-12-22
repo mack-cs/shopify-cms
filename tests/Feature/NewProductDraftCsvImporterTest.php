@@ -1047,6 +1047,29 @@ it('exports product names when complementary SKUs are missing and preserves unre
         ->toContain('Indigo Baobab Bracelet; Draft Without SKU; Unmatched Product Name');
 });
 
+it('names the unresolved complementary link and why the import kept it', function (): void {
+    $path = tempnam(sys_get_temp_dir(), 'draft-unresolved-complementary-import-');
+    file_put_contents(
+        $path,
+        "SKU,Title,Complementary Product SKUs\n"
+        ."MAIN-UNRESOLVED,Main Bracelet,MISSING-COMP-001\n"
+    );
+
+    $result = app(NewProductDraftCsvImporter::class)->importFromPath($path);
+    $summary = NewProductDraftCsvImporter::resultNotification($result);
+
+    expect($result['created'])->toBe(1)
+        ->and($result['unresolved_product_references'])->toBe(1)
+        ->and($result['import_issues'][0])->toContain('Row 2 (MAIN-UNRESOLVED)')
+        ->and($result['import_issues'][0])->toContain('MISSING-COMP-001')
+        ->and($result['import_issues'][0])->toContain('could not be matched to a product, draft, or SKU')
+        ->and($summary['title'])->toBe('Import finished with problems')
+        ->and($summary['body'])->toContain('MISSING-COMP-001')
+        ->and($summary['status'])->toBe('warning');
+
+    @unlink($path);
+});
+
 it('resolves a complementary product name to its SKU when available', function (): void {
     Storage::fake('public');
     $product = Product::create(['import_id' => $this->draftCsvImport->id, 'title' => 'Indigo Baobab Bracelet',

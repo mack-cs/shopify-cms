@@ -4328,88 +4328,22 @@ class NewProductDraftResource extends Resource
                             return;
                         }
 
-                        $referenceParts = [];
-                        if (($result['resolved_product_references'] ?? 0) > 0) {
-                            $referenceParts[] = "Resolved links: {$result['resolved_product_references']}";
+                        $summary = NewProductDraftCsvImporter::resultNotification($result);
+                        if (! empty($result['pricing_batch'])) {
+                            $summary['body'] .= "\nImport batch: {$result['pricing_batch']}.";
                         }
-                        if (($result['unresolved_product_references'] ?? 0) > 0) {
-                            $referenceParts[] = "Unresolved links: {$result['unresolved_product_references']}";
-                        }
-
-                        $pendingApprovalPart = '';
-                        if (($result['skipped_pending_approval'] ?? 0) > 0) {
-                            $names = array_slice($result['pending_approval_handles'] ?? [], 0, 5);
-                            $pendingApprovalPart = ", Approval pending skips: {$result['skipped_pending_approval']}";
-                            if ($names !== []) {
-                                $pendingApprovalPart .= ' (' . implode(', ', $names) . ')';
-                            }
-                            $pendingApprovalPart .= '. Withdraw approval first if you still want to update those records.';
-                        }
-
-                        $protectedConflictPart = '';
-                        if (($result['protected_conflict_count'] ?? 0) > 0) {
-                            $conflicts = array_slice($result['protected_conflicts'] ?? [], 0, 5);
-                            $protectedConflictPart = ", Protected field conflicts: {$result['protected_conflict_count']}";
-                            if ($conflicts !== []) {
-                                $protectedConflictPart .= ' (' . implode(' | ', $conflicts) . ')';
-                            }
-                            $protectedConflictPart .= '. Handles were not changed.';
-                        }
-
-                        $failedSkus = array_values(array_filter(
-                            $result['failed_skus'] ?? [],
-                            fn (mixed $sku): bool => is_string($sku) && trim($sku) !== ''
-                        ));
-                        $failedSkuPart = $failedSkus === []
-                            ? ''
-                            : '. Failed SKUs: '.implode(', ', $failedSkus);
-
-                        $pricingBatchPart = empty($result['pricing_batch'])
-                            ? ''
-                            : ", Import batch: {$result['pricing_batch']}";
-
-                        $prepopulationPart = '';
-                        if (($result['prepopulation_applied'] ?? 0) > 0 || ($result['prepopulation_unmatched'] ?? 0) > 0) {
-                            $prepopulationPart = ", Collection prepopulation: " . ($result['prepopulation_applied'] ?? 0);
-                            if (($result['prepopulation_unmatched'] ?? 0) > 0) {
-                                $prepopulationPart .= ", Unmatched collection tags: {$result['prepopulation_unmatched']}";
-                            }
-                        }
-
-                        $seoCorrectionPart = '';
-                        if (($result['invalid_seo_count'] ?? 0) > 0) {
-                            $corrections = array_slice($result['seo_corrections'] ?? [], 0, 5);
-                            $seoCorrectionPart = ", SEO corrections required: {$result['invalid_seo_count']} field(s) across {$result['invalid_seo_rows']} row(s)";
-                            if ($corrections !== []) {
-                                $seoCorrectionPart .= ' (' . implode(' | ', $corrections) . ')';
-                            }
-                            $seoCorrectionPart .= '. Other fields were imported; invalid SEO values were not saved.';
+                        if (($result['prepopulation_unmatched'] ?? 0) > 0) {
+                            $summary['body'] .= "\n{$result['prepopulation_unmatched']} row(s) had collection tags that did not match a prepopulation rule.";
+                            $summary['status'] = 'warning';
+                            $summary['persistent'] = true;
+                            $summary['title'] = 'Import finished with problems';
                         }
 
                         self::sendNotification(Notification::make()
-                            ->title('Import complete')
-                            ->body(
-                                "Total: {$result['total']}, Created: {$result['created']}, " .
-                                "Updated: {$result['updated']}, SEO Drafts: {$result['seo_drafts_upserted']}, " .
-                                "Missing handle: {$result['skipped_missing_handle']}, " .
-                                "Duplicate SKU: {$result['skipped_duplicate_sku']}, " .
-                                "Reference rule skips: " . ($result['skipped_reference_validation'] ?? 0) .
-                                ($referenceParts === [] ? '' : ', ' . implode(', ', $referenceParts)) .
-                                $pendingApprovalPart .
-                                $protectedConflictPart .
-                                $pricingBatchPart .
-                                $prepopulationPart .
-                                $seoCorrectionPart .
-                                $failedSkuPart
-                            )
-                            ->status(
-                                ($result['skipped_pending_approval'] ?? 0) > 0
-                                || ($result['protected_conflict_count'] ?? 0) > 0
-                                || ($result['invalid_seo_count'] ?? 0) > 0
-                                || $failedSkus !== []
-                                    ? 'warning'
-                                    : 'success'
-                            )
+                            ->title($summary['title'])
+                            ->body(new HtmlString(nl2br(e($summary['body']))))
+                            ->status($summary['status'])
+                            ->persistent($summary['persistent'])
                         );
                     }),
                 Tables\Actions\Action::make('importUnlistedLaunch')
@@ -4435,18 +4369,13 @@ class NewProductDraftResource extends Resource
 
                             return;
                         }
-                        $failedSkus = array_values(array_filter(
-                            $result['failed_skus'] ?? [],
-                            fn (mixed $sku): bool => is_string($sku) && trim($sku) !== ''
-                        ));
+                        $summary = NewProductDraftCsvImporter::resultNotification($result);
 
                         self::sendNotification(Notification::make()
-                            ->title('Unlisted launch import complete')
-                            ->body(
-                                "Created: {$result['created']}. Updated: {$result['updated']}. SEO saved: {$result['seo_drafts_upserted']}."
-                                .($failedSkus === [] ? '' : ' Failed SKUs: '.implode(', ', $failedSkus))
-                            )
-                            ->status($failedSkus === [] ? 'success' : 'warning')
+                            ->title($summary['title'] === 'Import complete' ? 'Unlisted launch import complete' : 'Unlisted launch import finished with problems')
+                            ->body(new HtmlString(nl2br(e($summary['body']))))
+                            ->status($summary['status'])
+                            ->persistent($summary['persistent'])
                         );
                     }),
                 Tables\Actions\Action::make('importSaleUpdates')
