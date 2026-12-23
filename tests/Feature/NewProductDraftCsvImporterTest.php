@@ -18,6 +18,7 @@ use Illuminate\Support\Facades\Storage;
 uses(RefreshDatabase::class);
 
 beforeEach(function (): void {
+    config(['google_sheets.style_edit_enabled' => false]);
     $user = User::factory()->create();
     $this->draftCsvImport = Import::create([
         'filename' => 'new-product-draft-import.csv',

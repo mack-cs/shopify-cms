@@ -80,6 +80,51 @@ it('uses the New Products form mutation for stacks, unlinked drafts and explicit
         ->and($draft->tags)->not->toContain('no-applicable-look');
     expect(fn () => NewProductDraftResource::mutateDraftFormData(['title' => 'Incomplete']))
         ->toThrow(ValidationException::class);
+
+    $skuOnly = NewProductDraft::create(NewProductDraftResource::mutateDraftFormData([
+        'sku' => 'SKU-ONLY-FORM',
+    ]));
+    expect($skuOnly->sku)->toBe('SKU-ONLY-FORM')
+        ->and($skuOnly->title)->toBeNull()
+        ->and($selection->selected($skuOnly))->toBe([])
+        ->and(fn () => $selection->assertClassified($skuOnly))->toThrow(ValidationException::class);
+});
+
+it('creates a sku-only draft from the quick create form without Shop Your Vibe', function (): void {
+    $role = \Spatie\Permission\Models\Role::findOrCreate(\App\Enums\RolesEnum::Admin->value);
+    $this->actingAs(\App\Models\User::factory()->create()->assignRole($role));
+
+    \Livewire\Livewire::test(\App\Filament\Resources\NewProductDraftResource\Widgets\QuickCreateNewProductDraft::class)
+        ->set('data.sku', 'SKU-ONLY-QUICK')
+        ->call('createDraft')
+        ->assertHasNoFormErrors();
+
+    $draft = NewProductDraft::query()->where('sku', 'SKU-ONLY-QUICK')->sole();
+    expect($draft->title)->toBeNull()
+        ->and(app(StyleEditSelection::class)->selected($draft))->toBe([]);
+});
+
+it('imports sku-only drafts without a Shop Your Vibe classification', function (): void {
+    $path = tempnam(sys_get_temp_dir(), 'sku-only-style-edit-');
+    file_put_contents($path, "SKU,Price\nSKU-ONLY-CSV,125\n");
+    try {
+        $result = app(NewProductDraftCsvImporter::class)->importFromPath($path);
+        $draft = NewProductDraft::query()->where('sku', 'SKU-ONLY-CSV')->sole();
+        expect($result['created'])->toBe(1)
+            ->and($draft->title)->toBeNull()
+            ->and(app(StyleEditSelection::class)->selected($draft))->toBe([]);
+    } finally {
+        unlink($path);
+    }
+
+    $titled = tempnam(sys_get_temp_dir(), 'titled-style-edit-');
+    file_put_contents($titled, "SKU,Title\nSKU-TITLED,Named Bracelet\n");
+    try {
+        expect(fn () => app(NewProductDraftCsvImporter::class)->importFromPath($titled))
+            ->toThrow(ValidationException::class, 'Shop the Style Edit');
+    } finally {
+        unlink($titled);
+    }
 });
 
 it('imports and round trips explicit classifications while rejecting missing and conflicting input', function (): void {

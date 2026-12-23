@@ -527,7 +527,11 @@ final class NewProductDraftCsvImporter
                 }
 
                 $seoReference = trim((string) ($sku ?: $handle ?: 'unknown product'));
-                if (StyleEditSelection::enabled() && (! $draft || $styleEditInputs !== [])) {
+                $skuOnlyCreate = ! $draft
+                    && filled($sku)
+                    && blank($data['title'] ?? null)
+                    && blank($handle);
+                if (StyleEditSelection::enabled() && (! $draft || $styleEditInputs !== []) && ! ($skuOnlyCreate && $styleEditInputs === [])) {
                     $looks = app(StyleEditSelection::class);
                     $rowLabel = 'Row '.($rowOffset + 1)." ({$seoReference})";
                     if ($styleEditInputs === []) {

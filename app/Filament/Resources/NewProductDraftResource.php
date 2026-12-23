@@ -7013,6 +7013,12 @@ class NewProductDraftResource extends Resource
 
         if (StyleEditSelection::enabled()) {
             $looks = app(StyleEditSelection::class);
+            $effectiveTitle = $title !== '' ? $title : trim((string) ($record?->title ?? ''));
+            $effectiveSku = trim((string) ($data['sku'] ?? $record?->sku ?? ''));
+            $selectionEmpty = $selection === null || $selection === '' || $selection === [];
+            if ($effectiveSku !== '' && $effectiveTitle === '' && $selectionEmpty && ! $reviewedShopifyLooks) {
+                return $data;
+            }
             $selected = $looks->validate($selection);
             $data['tags'] = $looks->apply($data['tags'] ?? $record?->tags, $selected);
             $recordForMerge = ($record ?? new NewProductDraft)->replicate();
@@ -7071,6 +7077,14 @@ class NewProductDraftResource extends Resource
             });
     }
 
+    public static function isSkuOnlyDraftInput(mixed $sku, mixed $title, ?NewProductDraft $record = null): bool
+    {
+        $effectiveSku = trim((string) ($sku ?: $record?->sku ?: ''));
+        $effectiveTitle = trim((string) ($title ?: $record?->title ?: ''));
+
+        return $effectiveSku !== '' && $effectiveTitle === '';
+    }
+
     public static function styleEditSelect(): Select
     {
         return Select::make('style_edit_selection')
@@ -7078,7 +7092,9 @@ class NewProductDraftResource extends Resource
             ->placeholder('Select Shop Your Vibe looks')
             ->options(fn (): array => app(StyleEditSelection::class)->options())
             ->visible(fn (): bool => StyleEditSelection::enabled())
-            ->required(fn (): bool => StyleEditSelection::enabled());
+            ->required(fn (Get $get, ?NewProductDraft $record): bool => StyleEditSelection::enabled()
+                && ! self::isSkuOnlyDraftInput($get('sku'), $get('title'), $record))
+            ->helperText('Optional when creating a draft with only a SKU. Required before approval.');
     }
 
     private static function styleEditPublishingVersions(iterable $records): array
