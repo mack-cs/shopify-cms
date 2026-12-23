@@ -6,18 +6,23 @@ use App\Filament\Resources\InventoryResource;
 use App\Filament\Resources\InventoryAdjustmentRequestResource;
 use App\Filament\Resources\InventoryResource\Widgets\InventoryRunBanner;
 use App\Jobs\DailyShopifyInventoryRefreshJob;
+use App\Jobs\PublishOperationalProcurementRowsJob;
 use App\Models\InventoryAdjustmentRequest;
 use App\Models\ProcurementIncomingStock;
 use App\Models\ProcurementSupplierImportBatch;
 use App\Models\ProcurementSupplierOrder;
+use App\Models\ProcurementSupplierOrderLine;
 use App\Models\ProcurementSupplierReceipt;
 use App\Models\Variant;
+use Illuminate\Contracts\View\View;
+use Illuminate\Support\Collection;
 use App\Models\User;
 use App\Enums\PermissionEnum;
 use App\Services\AsyncJobStateService;
 use App\Services\InventoryAccessService;
 use App\Services\Procurement\ProcurementPriceUpdateService;
 use App\Services\Procurement\SupplierOrderCsvService;
+use App\Services\Procurement\SupplierOrderService;
 use App\Services\ProcurementPipelineService;
 use App\Services\ProductInventoryCsvImporter;
 use Filament\Actions;
@@ -33,6 +38,7 @@ use Filament\Notifications\Notification;
 use Filament\Resources\Pages\ListRecords;
 use Filament\Resources\Pages\ListRecords\Tab;
 use Filament\Support\Enums\MaxWidth;
+use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -42,6 +48,8 @@ use Throwable;
 class ListInventories extends ListRecords
 {
     protected static string $resource = InventoryResource::class;
+
+    protected static string $view = 'filament.inventory.list-inventories';
 
     public ?string $supplierImportBatchUuid = null;
 
@@ -225,6 +233,27 @@ class ListInventories extends ListRecords
         return [
             InventoryRunBanner::class,
         ];
+    }
+
+    public function table(Table $table): Table
+    {
+        return parent::table($table)
+            ->emptyStateHeading(fn (): string => $this->getTableEmptyStateHeading() ?: 'No variants')
+            ->emptyStateDescription(fn (): ?string => $this->getTableEmptyStateDescription());
+    }
+
+    protected function applySearchToTableQuery(Builder $query): Builder
+    {
+        if ($this->activeTab === 'supplier_reports' && filled($this->getTableSearch())) {
+            $search = trim((string) $this->getTableSearch());
+
+            return $query->where(function (Builder $query) use ($search): void {
+                $query->where('order_number', 'like', '%'.$search.'%')
+                    ->orWhereHas('lines', fn (Builder $line): Builder => $line->where('sku', 'like', '%'.$search.'%'));
+            });
+        }
+
+        return parent::applySearchToTableQuery($query);
     }
 
     protected function getTableQuery(): ?Builder
@@ -449,6 +478,146 @@ class ListInventories extends ListRecords
         return "There are earlier pending supplier orders for one or more SKUs. Confirm that the receipt is correct and provide a reason before continuing.\n{$lines}";
     }
 
+    public function skuOnlySupplierOrdersView(): ?View
+    {
+        if ($this->activeTab !== 'orders') {
+            return null;
+        }
+
+        $lines = $this->skuOnlySupplierOrderLines($this->getTableSearch());
+        if ($lines->isEmpty()) {
+            return null;
+        }
+
+        return view('filament.inventory.sku-only-supplier-orders', ['lines' => $lines]);
+    }
+
+    public function viewSkuOnlySupplierOrderAction(): Actions\Action
+    {
+        return Actions\Action::make('viewSkuOnlySupplierOrder')
+            ->modalHeading(function (array $arguments): string {
+                $order = ProcurementSupplierOrder::query()->find($arguments['order'] ?? null);
+
+                return 'Supplier order - '.($order?->order_number ?: 'Order');
+            })
+            ->modalContent(function (array $arguments) {
+                $order = ProcurementSupplierOrder::query()
+                    ->with(['createdBy', 'amendments.amendedBy', 'lines.variant.product', 'lines.draft', 'lines.receipts'])
+                    ->findOrFail($arguments['order'] ?? 0);
+
+                return view('filament.inventory.supplier-order-report', ['order' => $order]);
+            })
+            ->modalSubmitAction(false)
+            ->modalCancelActionLabel('Close')
+            ->modalWidth(MaxWidth::FiveExtraLarge);
+    }
+
+    public function amendSkuOnlySupplierOrderAction(): Actions\Action
+    {
+        return Actions\Action::make('amendSkuOnlySupplierOrder')
+            ->visible(fn (): bool => app(InventoryAccessService::class)->canUpdateInventory(Auth::user()))
+            ->modalHeading('Amend SKU-only supplier order')
+            ->form([
+                \Filament\Forms\Components\TextInput::make('quantity_ordered')->label('Quantity Ordered')->integer()->minValue(1)->required(),
+                \Filament\Forms\Components\DatePicker::make('eta_date')->label('ETA')->native(false),
+                Textarea::make('reason')->label('Reason')->rows(3),
+            ])
+            ->fillForm(function (array $arguments): array {
+                $line = $this->skuOnlySupplierOrderLine((int) ($arguments['line'] ?? 0));
+
+                return [
+                    'quantity_ordered' => $line->quantity_ordered,
+                    'eta_date' => $line->eta_date?->toDateString(),
+                ];
+            })
+            ->action(function (array $arguments, array $data): void {
+                $line = $this->skuOnlySupplierOrderLine((int) ($arguments['line'] ?? 0));
+                app(SupplierOrderService::class)->amendLine($line, $data, Auth::id(), $data['reason'] ?? null);
+                $this->publishSkuOnlyDraftOrder($line);
+                Notification::make()->title('Order line amended')->success()->send();
+            });
+    }
+
+    public function cancelSkuOnlySupplierOrderAction(): Actions\Action
+    {
+        return Actions\Action::make('cancelSkuOnlySupplierOrder')
+            ->visible(fn (): bool => app(InventoryAccessService::class)->canUpdateInventory(Auth::user()))
+            ->color('danger')
+            ->requiresConfirmation()
+            ->modalHeading('Cancel SKU-only supplier order')
+            ->form([
+                Textarea::make('reason')->label('Reason')->rows(3)->required(),
+            ])
+            ->action(function (array $arguments, array $data): void {
+                $line = $this->skuOnlySupplierOrderLine((int) ($arguments['line'] ?? 0));
+                app(SupplierOrderService::class)->cancelOutstanding($line, Auth::id(), $data['reason'] ?? null);
+                $this->publishSkuOnlyDraftOrder($line);
+                Notification::make()->title('Order line cancelled')->success()->send();
+            });
+    }
+
+    protected function getTableEmptyStateHeading(): ?string
+    {
+        if ($this->activeTab === 'orders' && $this->skuOnlySupplierOrderLines($this->getTableSearch())->isNotEmpty()) {
+            return 'No matching Shopify variants';
+        }
+
+        return null;
+    }
+
+    protected function getTableEmptyStateDescription(): ?string
+    {
+        if ($this->activeTab === 'orders' && $this->skuOnlySupplierOrderLines($this->getTableSearch())->isNotEmpty()) {
+            return 'SKU-only supplier orders for this search are listed above.';
+        }
+
+        return null;
+    }
+
+    private function skuOnlySupplierOrderLine(int $lineId): ProcurementSupplierOrderLine
+    {
+        return ProcurementSupplierOrderLine::query()
+            ->whereKey($lineId)
+            ->whereNull('variant_id')
+            ->whereNotNull('new_product_draft_id')
+            ->firstOrFail();
+    }
+
+    private function publishSkuOnlyDraftOrder(ProcurementSupplierOrderLine $line): void
+    {
+        if (! $line->new_product_draft_id) {
+            return;
+        }
+
+        try {
+            PublishOperationalProcurementRowsJob::dispatch([], draftIds: [(int) $line->new_product_draft_id], appendMissing: true)
+                ->onQueue((string) config('procurement.queue', 'procurement'));
+        } catch (Throwable $exception) {
+            report($exception);
+        }
+    }
+
+    /** @return Collection<int, ProcurementSupplierOrderLine> */
+    private function skuOnlySupplierOrderLines(?string $search = null): Collection
+    {
+        $search = strtoupper(trim((string) $search));
+
+        return ProcurementSupplierOrderLine::query()
+            ->with(['order', 'draft'])
+            ->whereNull('variant_id')
+            ->whereNotNull('new_product_draft_id')
+            ->where('status', 'open')
+            ->when($search !== '', function (Builder $query) use ($search): void {
+                $query->where(function (Builder $query) use ($search): void {
+                    $query->whereRaw('UPPER(TRIM(sku)) like ?', ['%'.$search.'%'])
+                        ->orWhereHas('order', fn (Builder $order): Builder => $order->whereRaw('UPPER(TRIM(order_number)) like ?', ['%'.$search.'%']));
+                });
+            })
+            ->orderBy('sku')
+            ->orderBy('eta_date')
+            ->get();
+    }
+
     private function pendingInventoryApprovalsCount(): int
     {
         $userId = Auth::id();
@@ -473,12 +642,15 @@ class ListInventories extends ListRecords
                 ->icon('heroicon-o-truck')
                 ->modifyQueryUsing(fn ($query) => $query
                     ->whereHas('product', fn ($product) => $product->nonBundle()))
-                ->badge((string) Variant::query()
-                    ->inventoryWorkspaceEligible()
-                    ->whereHas('product', fn ($product) => $product->nonBundle())
-                    ->whereHas('procurementIncomingStock', fn ($query) => $query
-                        ->where('total_quantity_on_order', '>', 0))
-                    ->count())
+                ->badge((string) (
+                    Variant::query()
+                        ->inventoryWorkspaceEligible()
+                        ->whereHas('product', fn ($product) => $product->nonBundle())
+                        ->whereHas('procurementIncomingStock', fn ($query) => $query
+                            ->where('total_quantity_on_order', '>', 0))
+                        ->count()
+                    + $this->skuOnlySupplierOrderLines()->count()
+                ))
                 ->badgeColor('info'),
             'supplier_reports' => Tab::make('Supplier Reporting')
                 ->icon('heroicon-o-document-chart-bar')

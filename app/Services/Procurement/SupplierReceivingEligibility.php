@@ -13,15 +13,7 @@ final class SupplierReceivingEligibility
 {
     public function variantForLine(ProcurementSupplierOrderLine $line, bool $persist = false): Variant
     {
-        $variant = $line->variant;
-        if (! $variant) {
-            $matches = Variant::active()->whereRaw('UPPER(TRIM(sku)) = ?', [strtoupper(trim($line->sku))])
-                ->whereHas('product', fn ($q) => $q->procurementOrderEligible()
-                    ->when($line->draft?->shopify_id, fn ($q, $id) => $q->where('shopify_id', $id)))->get();
-            if ($matches->count() === 1) {
-                $variant = $matches->first();
-            }
-        }
+        $variant = $this->matchingVariant($line);
         if (! $variant) {
             throw ValidationException::withMessages(['sku' => "SKU {$line->sku}: create the product in Shopify, then synchronize its product, variant and inventory item mappings before receiving inventory."]);
         }
@@ -33,6 +25,65 @@ final class SupplierReceivingEligibility
         }
 
         return $variant;
+    }
+
+    public function assertCanStage(ProcurementSupplierOrderLine $line): void
+    {
+        $variant = $this->matchingVariant($line);
+        if ($variant) {
+            $this->assertVariant($variant);
+
+            return;
+        }
+        if ($this->canStageUnmappedDraft($line)) {
+            return;
+        }
+
+        throw ValidationException::withMessages(['sku' => "SKU {$line->sku}: create the product in Shopify, then synchronize its product, variant and inventory item mappings before receiving inventory."]);
+    }
+
+    public function canPushToShopify(ProcurementSupplierOrderLine $line): bool
+    {
+        try {
+            $this->variantForLine($line);
+
+            return true;
+        } catch (ValidationException) {
+            return false;
+        }
+    }
+
+    public function canStageUnmappedDraft(ProcurementSupplierOrderLine $line): bool
+    {
+        $line->loadMissing('draft');
+        $draft = $line->draft;
+        if (! $draft || $draft->isBundleOrStack()) {
+            return false;
+        }
+        $sku = strtoupper(trim((string) $line->sku));
+        if ($sku === '' || strtoupper(trim((string) $draft->sku)) !== $sku) {
+            return false;
+        }
+        if (! in_array(strtolower(trim((string) $draft->status)), ['active', 'draft'], true)) {
+            return false;
+        }
+
+        return $this->matchingVariant($line) === null;
+    }
+
+    private function matchingVariant(ProcurementSupplierOrderLine $line): ?Variant
+    {
+        $variant = $line->variant;
+        if ($variant) {
+            return $variant;
+        }
+
+        $line->loadMissing('draft');
+        $matches = Variant::active()->whereRaw('UPPER(TRIM(sku)) = ?', [strtoupper(trim((string) $line->sku))])
+            ->whereHas('product', fn ($q) => $q->procurementOrderEligible()
+                ->when($line->draft?->shopify_id, fn ($q, $id) => $q->where('shopify_id', $id)))->get();
+
+        return $matches->count() === 1 ? $matches->first() : null;
     }
 
     public function assertVariant(Variant $variant): void

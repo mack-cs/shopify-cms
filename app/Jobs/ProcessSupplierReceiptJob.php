@@ -133,7 +133,11 @@ class ProcessSupplierReceiptJob implements ShouldQueue
                 $receipt->created_by,
                 $receipt->source.':receipt',
             );
-            $sheets->publishOperational([$line->variant_id]);
+            $sheets->publishOperational(
+                array_values(array_filter([(int) $line->variant_id])),
+                draftIds: array_values(array_filter([(int) $line->new_product_draft_id])),
+                appendMissing: true,
+            );
             $queueTracker = DB::transaction(function () use ($receipt): bool {
                 $committed = ProcurementSupplierReceipt::query()->lockForUpdate()->findOrFail($receipt->id);
                 $committed->fill([

@@ -36,4 +36,27 @@ class ProcurementSupplierOrderLine extends Model
     {
         return $this->quantity_uncertain>0 ? 0 : max(0,$this->quantity_outstanding-$this->quantity_staged);
     }
+
+    public function localReceivedQuantity(): int
+    {
+        if ($this->relationLoaded('receipts')) {
+            return (int) $this->receipts
+                ->whereIn('status', ['pending', 'processing', 'succeeded'])
+                ->sum('quantity_received');
+        }
+
+        return (int) $this->receipts()->whereIn('status', ['pending', 'processing', 'succeeded'])->sum('quantity_received');
+    }
+
+    public function planningOutstandingQuantity(): int
+    {
+        $received = $this->variant_id ? $this->quantity_received : $this->localReceivedQuantity();
+
+        return max(0, (int) $this->quantity_ordered - $received);
+    }
+
+    public function planningReceivedQuantity(): int
+    {
+        return $this->variant_id ? $this->quantity_received : $this->localReceivedQuantity();
+    }
 }

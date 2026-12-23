@@ -23,8 +23,11 @@ final class SupplierReceiptService
         $receipt = DB::transaction(function () use ($line, $quantity, $idempotencyKey, $userId, $source, $batchId, $grvNumber, $outOfSequenceReason, $outOfSequenceConfirmedBy): ProcurementSupplierReceipt {
             $existing = ProcurementSupplierReceipt::query()->where('idempotency_key', $idempotencyKey)->first();
             if ($existing) return $existing;
-            $locked = ProcurementSupplierOrderLine::query()->with('order')->lockForUpdate()->findOrFail($line->id);
-            app(SupplierReceivingEligibility::class)->variantForLine($locked, persist:true);
+            $locked = ProcurementSupplierOrderLine::query()->with(['order', 'draft', 'variant'])->lockForUpdate()->findOrFail($line->id);
+            app(SupplierReceivingEligibility::class)->assertCanStage($locked);
+            if (app(SupplierReceivingEligibility::class)->canPushToShopify($locked)) {
+                app(SupplierReceivingEligibility::class)->variantForLine($locked, persist:true);
+            }
             if ($locked->receipts()->where('status', 'manual_review')->exists()) {
                 throw ValidationException::withMessages(['quantity_received' => 'An earlier receipt has an uncertain Shopify outcome. Reconcile it before receiving more stock.']);
             }
@@ -37,7 +40,9 @@ final class SupplierReceiptService
                 throw ValidationException::withMessages(['out_of_sequence_reason' => $this->warningMessage($locked, $outOfSequence)]);
             }
             $uuid = (string) Str::uuid();
-            $inventoryBefore = $locked->variant?->current_available_quantity ?? $locked->variant?->inventory_qty;
+            $inventoryBefore = $locked->variant?->current_available_quantity
+                ?? $locked->variant?->inventory_qty
+                ?? $locked->localReceivedQuantity();
             return ProcurementSupplierReceipt::query()->create([
                 'uuid' => $uuid, 'grv_number' => $grvNumber ?? $this->nextGrvNumber(), 'supplier_order_line_id' => $locked->id,
                 'quantity_received' => (int) $quantity, 'received_at' => now(),
@@ -214,7 +219,11 @@ final class SupplierReceiptService
             ->with('order')
             ->whereKeyNot($line->id)
             ->where('status', 'open')
-            ->where('variant_id', $line->variant_id)
+            ->when(
+                $line->variant_id,
+                fn ($query) => $query->where('variant_id', $line->variant_id),
+                fn ($query) => $query->whereRaw('UPPER(TRIM(sku)) = ?', [strtoupper(trim((string) $line->sku))]),
+            )
             ->whereNotNull('eta_date')
             ->whereDate('eta_date', '<', $line->eta_date)
             ->orderBy('eta_date')

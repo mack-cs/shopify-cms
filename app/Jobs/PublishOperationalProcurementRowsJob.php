@@ -16,11 +16,24 @@ class PublishOperationalProcurementRowsJob implements ShouldQueue
     public int $tries = 3;
     public int $timeout = 600;
 
-    /** @param array<int, int> $variantIds */
-    public function __construct(public array $variantIds, public bool $includeHumanInputs = false) {}
+    /**
+     * @param  array<int, int>  $variantIds
+     * @param  array<int, int>  $draftIds
+     */
+    public function __construct(
+        public array $variantIds,
+        public bool $includeHumanInputs = false,
+        public array $draftIds = [],
+        public bool $appendMissing = false,
+    ) {}
 
     public function handle(ProcurementSheetSyncService $sheets): void
     {
-        $sheets->publishOperational($this->variantIds, $this->includeHumanInputs);
+        $sheets->publishOperational(
+            $this->variantIds,
+            $this->includeHumanInputs,
+            appendMissing: $this->appendMissing,
+            draftIds: $this->draftIds,
+        );
     }
 }

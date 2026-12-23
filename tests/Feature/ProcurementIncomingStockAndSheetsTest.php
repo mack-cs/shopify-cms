@@ -23,6 +23,7 @@ use App\Services\OperationalProcurementCollectionResolver;
 use App\Services\Procurement\ProcurementActionPolicy;
 use App\Services\Procurement\ProcurementPriceUpdateService;
 use App\Services\Procurement\SupplierOrderService;
+use App\Services\Procurement\SupplierReceiptService;
 use App\Services\ProcurementIncomingStockService;
 use App\Services\ProcurementPredictionIngestService;
 use App\Services\SalePercentageCalculator;
@@ -809,7 +810,7 @@ it('includes prelaunch drafts in procurement records while excluding test drafts
 
     $draft = $records->firstWhere('sku', 'DRAFT-001');
     expect($draft['current_price'])->toBe('540.00')
-        ->and($draft['current_inventory'])->toBe(15)
+        ->and($draft['current_inventory'])->toBe(0)
         ->and($draft['bead_color_finish'])->toBe('Colourful')
         ->and($draft['sibling_shapes'])->toBe('')
         ->and($draft['action_reason'])->toContain('Prelaunch draft');
@@ -1458,6 +1459,64 @@ it('does not double count CMS incoming stock after it is received into Shopify i
     expect($currentInventory)->toBe(60)
         ->and($incoming)->toBe(0)
         ->and($currentInventory + $incoming)->toBe(60);
+});
+
+it('uses locally received sku-only draft stock for procurement planning records', function (): void {
+    ProcurementCollectionConfig::query()->create([
+        'shopify_collection_id' => 'gid://shopify/Collection/1', 'collection_handle' => 'livi-road',
+        'collection_title' => 'Livi Road', 'is_active' => true, 'google_sheet_tab_name' => 'livi-road',
+    ]);
+    $draft = NewProductDraft::query()->create([
+        'sku' => 'SKU-ONLY-PLAN', 'status' => 'draft', 'variant_inventory_qty' => 15,
+        'tags' => 'all-products-collections, all-products, new-in',
+    ]);
+    $line = app(SupplierOrderService::class)->createForDraft($draft, 'PO-SKU-PLAN', 10, '2027-01-18');
+    app(SupplierReceiptService::class)->create($line, 4, 'sku-only-plan-receipt', dispatch: false);
+
+    $record = collect(app(ProcurementSheetDatasetBuilder::class)->records())->firstWhere('sku', 'SKU-ONLY-PLAN');
+
+    expect($record)->not->toBeNull()
+        ->and($record['current_inventory'])->toBe(4)
+        ->and($record['current_on_hand_inventory'])->toBe(4)
+        ->and($record['total_quantity_on_order'])->toBe(6)
+        ->and($record['projected_inventory_position'])->toBe(10)
+        ->and($record['_draft_id'])->toBe($draft->id);
+});
+
+it('updates procurement sheet inventory when a sku-only draft sku is already on the sheet', function (): void {
+    $draft = NewProductDraft::query()->create([
+        'sku' => 'SKU-ONLY-SHEET', 'status' => 'draft', 'variant_inventory_qty' => 15,
+    ]);
+    $line = app(SupplierOrderService::class)->createForDraft($draft, 'PO-SKU-SHEET', 8, '2027-01-18');
+    app(SupplierReceiptService::class)->create($line, 5, 'sku-only-sheet-receipt', dispatch: false);
+    config(['google_sheets.enabled' => true, 'google_sheets.spreadsheet_id' => 'sheet-1', 'google_sheets.master_tab' => 'master-file']);
+    $this->app->instance(ProcurementSheetSyncService::class, procurementTestSheetSync());
+    $headers = array_values(ProcurementSheetSchema::FIELDS);
+    $inventoryIndex = array_search('Available', $headers, true);
+    Http::fake(function (Request $request) use ($headers) {
+        if ($request->method() === 'GET' && str_contains($request->url(), '/values/')) {
+            $row = array_fill(0, count($headers), '');
+            $row[0] = 'SKU-ONLY-SHEET';
+
+            return Http::response(['values' => [$headers, $row]]);
+        }
+        if ($request->method() === 'GET') {
+            return Http::response(['sheets' => [
+                ['properties' => ['title' => 'master-file', 'sheetId' => 1]],
+            ]]);
+        }
+
+        return Http::response(['ok' => true]);
+    });
+
+    procurementTestSheetSync()->publishOperational(draftIds: [$draft->id]);
+    $updates = collect(Http::recorded())
+        ->map(fn (array $pair) => $pair[0])
+        ->filter(fn (Request $request): bool => $request->method() === 'POST' && str_contains($request->url(), ':batchUpdate'))
+        ->flatMap(fn (Request $request) => (array) data_get($request->data(), 'data', []));
+    $inventoryUpdate = $updates->first(fn (array $update): bool => str_contains((string) ($update['range'] ?? ''), (new ProcurementSheetSchema)->columnName($inventoryIndex).'2'));
+
+    expect($inventoryUpdate['values'][0][0] ?? null)->toBe(5);
 });
 
 /** @return array{Import,Variant} */

@@ -70,12 +70,34 @@ it('validates combined receipts consistently for upload and paste before staging
     expect($upload->valid_count)->toBe(0)->and($upload->invalid_count)->toBe(2)->and($paste->invalid_count)->toBe(2);
 });
 
-it('rejects unmapped draft receiving with an actionable Shopify mapping explanation', function () {
+it('stages unmapped draft receipts in the CMS until Shopify mappings exist', function () {
     Bus::fake();
     $draft = NewProductDraft::create(['title' => 'Not published', 'sku' => 'DRAFT-UNMAPPED', 'handle' => 'unmapped', 'status' => 'draft']);
-    app(SupplierOrderService::class)->createForDraft($draft, 'PO-DRAFT', 4, '2026-11-10');
+    $line = app(SupplierOrderService::class)->createForDraft($draft, 'PO-DRAFT', 4, '2026-11-10');
     $batch = procurementFixUpload("Order ID,SKU,Quantity Received\nPO-DRAFT,DRAFT-UNMAPPED,2\n", 'receipt');
-    expect($batch->invalid_count)->toBe(1)->and(implode(' ', array_merge(...array_values($batch->errors))))->toContain('Shopify', 'inventory');
+    expect($batch->valid_count)->toBe(1)->and($batch->invalid_count)->toBe(0);
+    app(SupplierOrderCsvService::class)->confirm($batch->uuid, dispatchReceipts: true);
+    $receipt = $line->receipts()->first();
+    expect($receipt)->not->toBeNull()
+        ->and($receipt->status)->toBe('pending')
+        ->and($receipt->quantity_received)->toBe(2)
+        ->and($line->fresh()->variant_id)->toBeNull()
+        ->and($line->fresh()->planningReceivedQuantity())->toBe(2)
+        ->and($line->fresh()->planningOutstandingQuantity())->toBe(2);
+    expect(fn () => app(SupplierReceiptService::class)->authorizePush($receipt, inventoryAuthorizedUser()->id, dispatch: false))
+        ->toThrow(ValidationException::class, 'Shopify');
+    Http::assertNothingSent();
+});
+
+it('stages a sku-only draft receipt without a title', function () {
+    Bus::fake();
+    $draft = NewProductDraft::create(['sku' => 'SKU-ONLY-RECV', 'status' => 'draft']);
+    $line = app(SupplierOrderService::class)->createForDraft($draft, 'PO-SKU-ONLY', 6, '2026-11-10');
+    $batch = procurementFixUpload("Order ID,SKU,Quantity Received\nPO-SKU-ONLY,SKU-ONLY-RECV,3\n", 'receipt');
+    expect($batch->valid_count)->toBe(1);
+    app(SupplierOrderCsvService::class)->confirm($batch->uuid, dispatchReceipts: false);
+    expect($line->receipts()->value('quantity_received'))->toBe(3)
+        ->and($line->fresh()->planningOutstandingQuantity())->toBe(3);
     Http::assertNothingSent();
 });
 

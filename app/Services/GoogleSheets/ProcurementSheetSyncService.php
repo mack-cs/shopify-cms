@@ -263,15 +263,13 @@ final class ProcurementSheetSyncService
         $updated = 0;
         foreach ($tabs as $tabConfig) {
             $tab = $tabConfig['name'];
-            $tabRecords = $tabConfig['collection_id'] === null
-                ? $records : $records->where('_collection_id', $tabConfig['collection_id']);
-            $targetSkus = $tabRecords->pluck('sku')->flip();
+            $recordsBySku = $records->keyBy('sku');
             $values = $this->currentLayoutValues($tab);
             $map = $this->mapForTab($tab, array_shift($values) ?? []);
             $rows = [];
             foreach ($values as $offset => $row) {
                 $sku = strtoupper(trim((string) ($row[$map['sku']] ?? '')));
-                if ($sku === '' || ! $targetSkus->has($sku)) {
+                if ($sku === '' || ! $recordsBySku->has($sku)) {
                     continue;
                 }
                 if (isset($rows[$sku])) {
@@ -281,10 +279,12 @@ final class ProcurementSheetSyncService
             }
             $updates = [];
             $append = [];
-            foreach ($tabRecords as $record) {
+            foreach ($records as $record) {
                 $rowNumber = $rows[$record['sku']] ?? null;
+                $belongsOnTab = $tabConfig['collection_id'] === null
+                    || (int) ($record['_collection_id'] ?? 0) === (int) $tabConfig['collection_id'];
                 if ($rowNumber === null) {
-                    if ($appendMissing) {
+                    if ($appendMissing && $belongsOnTab) {
                         $append[] = $this->orderedRow($record, $map);
                         $updated++;
                     }

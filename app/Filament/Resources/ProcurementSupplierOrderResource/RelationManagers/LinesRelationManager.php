@@ -31,8 +31,10 @@ final class LinesRelationManager extends RelationManager
                     ->wrap(),
                 TextColumn::make('variant.product.vendor')->label('Vendor')->placeholder('Draft'),
                 TextColumn::make('quantity_ordered')->label('Ordered')->numeric(),
-                TextColumn::make('quantity_received')->label('Received')->numeric(),
-                TextColumn::make('quantity_outstanding')->label('Outstanding')->numeric(),
+                TextColumn::make('quantity_received')->label('Received')->numeric()
+                    ->state(fn (ProcurementSupplierOrderLine $record): int => $record->planningReceivedQuantity()),
+                TextColumn::make('quantity_outstanding')->label('Outstanding')->numeric()
+                    ->state(fn (ProcurementSupplierOrderLine $record): int => $record->planningOutstandingQuantity()),
                 TextColumn::make('eta_date')->label('ETA')->date('d/m/Y')->placeholder('-'),
                 TextColumn::make('status')->badge(),
                 TextColumn::make('completed_at')->label('Completed')->dateTime('d/m/Y H:i')->placeholder('-'),

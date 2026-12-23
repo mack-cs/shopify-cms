@@ -61,10 +61,9 @@ final class ProcurementSheetDatasetBuilder
         $pendingDraftOrders = ProcurementSupplierOrderLine::query()
             ->where('status', 'open')
             ->whereNotNull('new_product_draft_id')
-            ->with('order')
-            ->withSum(['receipts as received_quantity' => fn ($query) => $query->where('status', 'succeeded')], 'quantity_received')
+            ->with(['order', 'receipts'])
             ->orderBy('eta_date')->orderBy('id')->get()
-            ->filter(fn (ProcurementSupplierOrderLine $line): bool => $line->quantity_outstanding > 0)
+            ->filter(fn (ProcurementSupplierOrderLine $line): bool => $line->planningOutstandingQuantity() > 0)
             ->groupBy('new_product_draft_id');
         $duplicateSkus = Variant::query()->active()->whereNotNull('sku')
             ->whereRaw("TRIM(COALESCE(sku, '')) != ''")
@@ -236,27 +235,27 @@ final class ProcurementSheetDatasetBuilder
                         Log::warning('Procurement collection resolution failed for draft', [
                             'sku' => $sku, 'draft_id' => $draft->id,
                         ]);
-
-                        continue;
                     }
 
                     $orders = $pendingDraftOrders->get($draft->id, collect());
                     $nextOrder = $orders->get(0);
                     $secondOrder = $orders->get(1);
-                    $outstandingTotal = (int) $orders->sum(fn (ProcurementSupplierOrderLine $line): int => $line->quantity_outstanding);
-                    $current = $draft->variant_inventory_qty;
+                    $outstandingTotal = (int) $orders->sum(fn (ProcurementSupplierOrderLine $line): int => $line->planningOutstandingQuantity());
+                    $current = $this->draftPlanningInventory($draft);
 
                     $records[] = [
                         '_variant_id' => null,
                         '_draft_id' => $draft->id,
-                        '_collection_id' => $collection->id,
+                        '_collection_id' => $collection?->id,
                         '_prediction_stale' => false,
                         '_procurement_actioned' => $outstandingTotal > 0,
                         'sku' => $sku,
                         'product' => $draft->title,
                         'vendor' => $draft->vendor,
                         'product_type' => $draft->type,
-                        'sibling_shapes' => $this->draftSiblingShapes($draft, $collection),
+                        'sibling_shapes' => $collection instanceof ProcurementCollectionConfig
+                            ? $this->draftSiblingShapes($draft, $collection)
+                            : '',
                         'bead_color_finish' => trim((string) ($draft->bead_colour_finish ?? '')),
                         'current_cost' => $draft->material_cost === null ? null : number_format((float) $draft->material_cost, 2, '.', ''),
                         'new_cost' => null,
@@ -297,7 +296,7 @@ final class ProcurementSheetDatasetBuilder
                         'current_committed_inventory' => null,
                         'current_reserved_inventory' => null,
                         'current_on_hand_inventory' => $current,
-                        'last_updated' => $draft->updated_at
+                        'last_updated' => ($this->draftPlanningUpdatedAt($draft) ?? $draft->updated_at)
                             ?->timezone((string) config('procurement.timezone', 'Africa/Johannesburg'))
                             ->format('d/m/Y H:i'),
                     ];
@@ -400,6 +399,31 @@ final class ProcurementSheetDatasetBuilder
         }
 
         return is_numeric($cost) ? number_format((float) $cost, 2, '.', '') : null;
+    }
+
+    private function draftPlanningInventory(NewProductDraft $draft): int
+    {
+        return (int) ProcurementSupplierOrderLine::query()
+            ->where('new_product_draft_id', $draft->id)
+            ->with('receipts')
+            ->get()
+            ->sum(fn (ProcurementSupplierOrderLine $line): int => $line->localReceivedQuantity());
+    }
+
+    private function draftPlanningUpdatedAt(NewProductDraft $draft): mixed
+    {
+        $receivedAt = ProcurementSupplierOrderLine::query()
+            ->where('new_product_draft_id', $draft->id)
+            ->with('receipts')
+            ->get()
+            ->flatMap(fn (ProcurementSupplierOrderLine $line) => $line->receipts)
+            ->filter(fn ($receipt): bool => in_array((string) $receipt->status, ['pending', 'processing', 'succeeded'], true))
+            ->map(fn ($receipt) => $receipt->received_at ?? $receipt->created_at)
+            ->filter()
+            ->sortDesc()
+            ->first();
+
+        return $receivedAt ?: $draft->updated_at;
     }
 
     private function collectionForDraft(NewProductDraft $draft): ?ProcurementCollectionConfig

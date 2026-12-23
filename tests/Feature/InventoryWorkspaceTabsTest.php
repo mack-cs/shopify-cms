@@ -7,6 +7,7 @@ use App\Models\InventoryAdjustmentRequest;
 use App\Models\ProcurementIncomingStock;
 use App\Models\ProcurementSupplierOrder;
 use App\Models\ProcurementSupplierReceipt;
+use App\Models\NewProductDraft;
 use App\Models\Product;
 use App\Models\User;
 use App\Models\Variant;
@@ -74,6 +75,91 @@ it('accepts a supplier order for a draft shopify product', function (): void {
 
     expect($variant->supplierOrderLines()->count())->toBe(1)
         ->and($product->fresh()->status)->toBe('draft');
+});
+
+it('shows a saved supplier order for a sku-only draft on supplier orders', function (): void {
+    config(['google_sheets.enabled' => false]);
+    $user = User::factory()->create(['is_active' => true]);
+    Permission::findOrCreate(PermissionEnum::InventoryUpdate->value);
+    $user->givePermissionTo(PermissionEnum::InventoryUpdate->value);
+    $draft = NewProductDraft::query()->create([
+        'sku' => 'SKU-ONLY-PO',
+        'status' => 'draft',
+        'origin' => NewProductDraft::ORIGIN_DRAFT_TOOL,
+    ]);
+    $import = Import::query()->create([
+        'filename' => 'sku-only-po.csv', 'mode' => 'append', 'status' => 'ready', 'created_by' => $user->id,
+    ]);
+    $product = Product::query()->create([
+        'import_id' => $import->id, 'handle' => 'sku-only-neighbour', 'title' => 'Neighbour bracelet', 'status' => 'active',
+    ]);
+    Variant::query()->create(['product_id' => $product->id, 'sku' => 'NEIGHBOUR-PO']);
+    app(SupplierOrderService::class)->createForDraft($draft, 'PO-SKU-ONLY', 12, '2027-01-18', $user->id);
+    $this->actingAs($user);
+
+    Livewire::test(ListInventories::class)
+        ->set('activeTab', 'orders')
+        ->assertSee('NEIGHBOUR-PO')
+        ->assertSee('SKU-only supplier orders')
+        ->assertSee('SKU-ONLY-PO')
+        ->assertSee('PO-SKU-ONLY')
+        ->assertSee('12')
+        ->assertSee('18/01/2027')
+        ->assertSee('Order Details')
+        ->assertSee('Amend')
+        ->assertSee('Cancel');
+
+    Livewire::test(ListInventories::class)
+        ->set('activeTab', 'orders')
+        ->searchTable('SKU-ONLY-PO')
+        ->assertSee('SKU-only supplier orders')
+        ->assertSee('SKU-ONLY-PO')
+        ->assertSee('PO-SKU-ONLY')
+        ->assertSee('12')
+        ->assertSee('18/01/2027')
+        ->assertSee('SKU-only supplier orders for this search are listed above.');
+
+    $order = ProcurementSupplierOrder::query()->where('order_number', 'PO-SKU-ONLY')->firstOrFail();
+    Livewire::test(ListInventories::class)
+        ->set('activeTab', 'supplier_reports')
+        ->searchTable('SKU-ONLY-PO')
+        ->assertCanSeeTableRecords([$order])
+        ->mountTableAction('viewSupplierOrderReport', $order)
+        ->assertSee('SKU-only draft')
+        ->assertSee('18/01/2027');
+
+    Livewire::test(ListInventories::class)
+        ->set('activeTab', 'everyday')
+        ->searchTable('SKU-ONLY-PO')
+        ->assertDontSee('SKU-only supplier orders');
+});
+
+it('amends a sku-only supplier order from supplier orders', function (): void {
+    config(['google_sheets.enabled' => false]);
+    $user = User::factory()->create(['is_active' => true]);
+    Permission::findOrCreate(PermissionEnum::InventoryUpdate->value);
+    $user->givePermissionTo(PermissionEnum::InventoryUpdate->value);
+    $draft = NewProductDraft::query()->create([
+        'sku' => 'SKU-ONLY-AMEND',
+        'status' => 'draft',
+        'origin' => NewProductDraft::ORIGIN_DRAFT_TOOL,
+    ]);
+    $line = app(SupplierOrderService::class)->createForDraft($draft, 'PO-SKU-AMEND', 12, '2027-01-18', $user->id);
+    $this->actingAs($user);
+
+    Livewire::test(ListInventories::class)
+        ->set('activeTab', 'orders')
+        ->mountAction('amendSkuOnlySupplierOrder', ['line' => $line->id])
+        ->setActionData([
+            'quantity_ordered' => 15,
+            'eta_date' => '2027-02-01',
+            'reason' => 'Supplier confirmed extra units',
+        ])
+        ->callMountedAction()
+        ->assertNotified('Order line amended');
+
+    expect($line->fresh()->quantity_ordered)->toBe(15)
+        ->and($line->fresh()->eta_date?->toDateString())->toBe('2027-02-01');
 });
 
 it('separates everyday inventory controls from supplier order controls', function (): void {

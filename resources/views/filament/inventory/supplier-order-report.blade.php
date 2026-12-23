@@ -14,8 +14,8 @@
             Supplier:
             {{ $order->lines->pluck('variant.product.vendor')->filter()->unique()->implode(', ') ?: '-' }}
             - Ordered {{ $order->lines->sum('quantity_ordered') }}
-            - Received {{ $order->lines->sum(fn ($line) => $line->quantity_received) }}
-            - Outstanding {{ $order->lines->sum(fn ($line) => $line->quantity_outstanding) }}
+            - Received {{ $order->lines->sum(fn ($line) => $line->planningReceivedQuantity()) }}
+            - Outstanding {{ $order->lines->sum(fn ($line) => $line->planningOutstandingQuantity()) }}
         </div>
         @php
             $grvs = $order->lines->flatMap(fn ($line) => $line->receipts)->pluck('grv_number')->filter()->unique()->values();
@@ -42,6 +42,7 @@
                     <th class="py-2 text-left">Ordered</th>
                     <th class="py-2 text-left">Received</th>
                     <th class="py-2 text-left">Outstanding</th>
+                    <th class="py-2 text-left">ETA</th>
                     <th class="py-2 text-left">Status</th>
                     <th class="py-2 text-left">GRVs</th>
                 </tr>
@@ -50,10 +51,11 @@
                 @foreach($order->lines->sortBy('sku') as $line)
                     <tr class="border-b align-top">
                         <td class="py-2">{{ $line->sku }}</td>
-                        <td class="py-2">{{ $line->variant?->product?->title ?? $line->draft?->title ?? '-' }}</td>
+                        <td class="py-2">{{ $line->variant?->product?->title ?: ($line->draft?->title ?: ($line->new_product_draft_id ? 'SKU-only draft' : '-')) }}</td>
                         <td class="py-2">{{ $line->quantity_ordered }}</td>
-                        <td class="py-2">{{ $line->quantity_received }}</td>
-                        <td class="py-2">{{ $line->quantity_outstanding }}</td>
+                        <td class="py-2">{{ $line->planningReceivedQuantity() }}</td>
+                        <td class="py-2">{{ $line->planningOutstandingQuantity() }}</td>
+                        <td class="py-2">{{ $line->eta_date?->format('d/m/Y') ?: '-' }}</td>
                         <td class="py-2">{{ ucfirst($line->status) }}</td>
                         <td class="py-2">{{ $line->receipts->pluck('grv_number')->filter()->unique()->implode(', ') ?: '-' }}</td>
                     </tr>

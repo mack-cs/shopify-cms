@@ -153,8 +153,12 @@ final class SupplierOrderCsvService
         }
         if ($dispatchReceipts) {
             foreach (array_unique($receiptIds) as $id) {
+                $receipt = ProcurementSupplierReceipt::query()->with(['line.draft', 'line.variant'])->findOrFail($id);
+                if (! app(\App\Services\Procurement\SupplierReceivingEligibility::class)->canPushToShopify($receipt->line)) {
+                    continue;
+                }
                 if ($userId !== null) {
-                    $this->receipts->authorizePush(ProcurementSupplierReceipt::findOrFail($id), $userId);
+                    $this->receipts->authorizePush($receipt, $userId);
                 } else {
                     ProcessSupplierReceiptJob::dispatch($id);
                 }
@@ -163,6 +167,9 @@ final class SupplierOrderCsvService
         $batch->refresh();
         if ($batch->type === 'order') {
             $this->publishOrderRows($batch);
+        }
+        if ($batch->type === 'receipt') {
+            $this->publishReceiptRows($batch);
         }
 
         return $batch;
@@ -209,7 +216,11 @@ final class SupplierOrderCsvService
         if ($variants->count() === 1 && $variants->first()->product?->isStackProduct()) {
             return 'This SKU is a stack product. Receive its component products instead of the stack.';
         }
-        if ($variants->isEmpty()) {
+        $draftExists = NewProductDraft::query()
+            ->whereIn(DB::raw('LOWER(TRIM(COALESCE(status, "")))'), ['active', 'draft'])
+            ->whereRaw('UPPER(TRIM(sku)) = ?', [$sku])
+            ->exists();
+        if ($variants->isEmpty() && ! $draftExists) {
             return 'This SKU does not match an active product. Check the SKU.';
         }
 
@@ -238,9 +249,41 @@ final class SupplierOrderCsvService
     {
         $skus = collect($batch->preview_rows)->filter(fn ($row) => (bool) ($row['_saved'] ?? $row['_valid'] ?? false))->pluck('sku')->map(fn ($sku) => strtoupper(trim((string) $sku)))->unique();
         $ids = Variant::query()->active()->whereIn(DB::raw('UPPER(TRIM(sku))'), $skus)->pluck('id')->all();
-        if ($ids !== []) {
-            PublishOperationalProcurementRowsJob::dispatch($ids, includeHumanInputs: true)
-                ->onQueue((string) config('procurement.queue', 'procurement'));
+        $draftIds = NewProductDraft::query()
+            ->whereIn(DB::raw('UPPER(TRIM(sku))'), $skus)
+            ->whereIn(DB::raw('LOWER(TRIM(COALESCE(status, "")))'), ['active', 'draft'])
+            ->pluck('id')
+            ->all();
+        if ($ids !== [] || $draftIds !== []) {
+            try {
+                PublishOperationalProcurementRowsJob::dispatch($ids, includeHumanInputs: true, draftIds: $draftIds, appendMissing: true)
+                    ->onQueue((string) config('procurement.queue', 'procurement'));
+            } catch (\Throwable $exception) {
+                report($exception);
+            }
+        }
+    }
+
+    private function publishReceiptRows(ProcurementSupplierImportBatch $batch): void
+    {
+        $saved = collect($batch->preview_rows)->filter(fn ($row) => (bool) ($row['_saved'] ?? false));
+        $skus = $saved->pluck('sku')->map(fn ($sku) => strtoupper(trim((string) $sku)))->filter()->unique();
+        if ($skus->isEmpty()) {
+            return;
+        }
+        $ids = Variant::query()->active()->whereIn(DB::raw('UPPER(TRIM(sku))'), $skus)->pluck('id')->all();
+        $draftIds = NewProductDraft::query()
+            ->whereIn(DB::raw('UPPER(TRIM(sku))'), $skus)
+            ->whereIn(DB::raw('LOWER(TRIM(COALESCE(status, "")))'), ['active', 'draft'])
+            ->pluck('id')
+            ->all();
+        if ($ids !== [] || $draftIds !== []) {
+            try {
+                PublishOperationalProcurementRowsJob::dispatch($ids, draftIds: $draftIds, appendMissing: true)
+                    ->onQueue((string) config('procurement.queue', 'procurement'));
+            } catch (\Throwable $exception) {
+                report($exception);
+            }
         }
     }
 
@@ -297,7 +340,7 @@ final class SupplierOrderCsvService
             } else {
                 $eligible = true;
                 try {
-                    app(SupplierReceivingEligibility::class)->variantForLine($line);
+                    app(SupplierReceivingEligibility::class)->assertCanStage($line);
                 } catch (ValidationException $e) {
                     $eligible = false;
                     $errors = array_merge($errors, collect($e->errors())->flatten()->all());
